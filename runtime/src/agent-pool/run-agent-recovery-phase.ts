@@ -45,6 +45,8 @@ const RECOVERY_FINALIZATION_RESERVE_RATIO = 0.15;
 interface RecoveryFailureSignatureRecord {
   atMs: number;
   signature: string;
+  turnId: string | null;
+  grantedFirstRuntimeContextCompaction: boolean;
 }
 
 const recentRecoveryFailuresByChat = new Map<string, RecoveryFailureSignatureRecord[]>();
@@ -84,6 +86,7 @@ export interface RunAgentRecoveryPhaseOptions {
   onInfo?: (message: string, data: Record<string, unknown>) => void;
   onWarn?: (message: string, data: Record<string, unknown>) => void;
   clearAttachments(chatJid: string): void;
+  isCancelled?: () => boolean;
   toolCallCap?: {
     exceeded: boolean;
     count: number;
@@ -166,6 +169,9 @@ export function shouldSuppressRecoveryLoop(options: {
   failureCategory: AgentFailureCategory;
   classifier: RecoveryClassifier;
   strategy: RecoveryStrategy;
+  recoveryAttemptsUsed: number;
+  sawCompactionIntent: boolean;
+  turnId?: string | null;
   now?: number;
 }): { suppress: boolean; attemptsInWindow: number; windowMs: number } {
   const recoveryPolicy = getRecoveryPolicyConfig();
@@ -186,16 +192,40 @@ export function shouldSuppressRecoveryLoop(options: {
 
   const current = recentRecoveryFailuresByChat.get(options.chatJid) ?? [];
   const filtered = current.filter((entry) => (now - entry.atMs) <= windowMs);
-  filtered.push({ atMs: now, signature });
+  const turnId = options.turnId?.trim() || null;
+  const eligibleFirstRuntimeContextCompaction = turnId !== null
+    && options.recoveryAttemptsUsed === 0
+    && options.sawCompactionIntent
+    && options.failureCategory === "context_pressure"
+    && options.classifier === "context_pressure"
+    && options.strategy === "compact_then_retry";
+  const firstRuntimeContextCompactionAlreadyGranted = eligibleFirstRuntimeContextCompaction
+    && filtered.some((entry) => entry.turnId === turnId && entry.grantedFirstRuntimeContextCompaction);
+  const grantFirstRuntimeContextCompaction = eligibleFirstRuntimeContextCompaction
+    && !firstRuntimeContextCompactionAlreadyGranted;
+
+  filtered.push({
+    atMs: now,
+    signature,
+    turnId,
+    grantedFirstRuntimeContextCompaction: grantFirstRuntimeContextCompaction,
+  });
   recentRecoveryFailuresByChat.set(options.chatJid, filtered.slice(-200));
 
   const attemptsInWindow = filtered.filter((entry) => entry.signature === signature).length;
   const maxFailures = Math.max(1, recoveryPolicy.loopGuardMaxFailures);
   return {
-    suppress: attemptsInWindow >= maxFailures,
+    // A runtime-requested mid-turn compaction gets one recorded grace per
+    // stable turn. Later failures and one-shot protected continuations carry
+    // the same turn ID, so the ordinary cross-run threshold still bounds them.
+    suppress: !grantFirstRuntimeContextCompaction && attemptsInWindow >= maxFailures,
     attemptsInWindow,
     windowMs,
   };
+}
+
+export function resetRecoveryLoopGuardForTests(): void {
+  recentRecoveryFailuresByChat.clear();
 }
 
 export function shouldDisableToolsForRecoveryAttempt(
@@ -425,6 +455,7 @@ export async function runAgentRecoveryPhase(options: RunAgentRecoveryPhaseOption
   let attemptPrompt = prompt;
   let recoveryContinuationWithoutTools = false;
   let lastAttemptWasGenericProtected = false;
+  let successfulRecoveryCompaction = false;
   let turnToolExecutionCount = 0;
   let recoveryAttemptsUsed = 0;
   let lastClassifier: RecoveryClassifier | null = null;
@@ -461,6 +492,12 @@ export async function runAgentRecoveryPhase(options: RunAgentRecoveryPhaseOption
     recoveryBudgetAccumulatedMs += Math.max(0, Date.now() - recoveryBudgetStartedAt);
     recoveryBudgetStartedAt = null;
   };
+  const cancelledOutput = (): AgentOutput => ({
+    status: "error",
+    result: null,
+    error: "Operation cancelled.",
+    failureCategory: "aborted",
+  });
   const buildProtectedHandoff = (duration: number, detail: string, finalText: string | null = null): AgentOutput => {
     const error = `Protected recovery cannot authoritatively complete tool-dependent work: ${detail}`;
     lastClassifier = "tool_activity";
@@ -488,6 +525,7 @@ export async function runAgentRecoveryPhase(options: RunAgentRecoveryPhaseOption
       failureCategory: "no_terminal_output",
       nextAction: "Continue automatically in one ordinary turn with the restored tool baseline.",
       requiresToolEnabledContinuation: true,
+      protectedRecoveryHandoff: { afterSuccessfulCompaction: successfulRecoveryCompaction },
       recovery,
     };
   };
@@ -497,6 +535,7 @@ export async function runAgentRecoveryPhase(options: RunAgentRecoveryPhaseOption
     // throw + catch + retry from starving the event loop when the error
     // path never reaches an await that actually suspends.
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    if (options.isCancelled?.()) return cancelledOutput();
 
     // Generic tools-disabled retries cannot authoritatively complete work and
     // their output is intentionally discarded by the protected handoff. Do
@@ -641,6 +680,12 @@ export async function runAgentRecoveryPhase(options: RunAgentRecoveryPhaseOption
       }
     }
 
+    if (options.isCancelled?.()) return cancelledOutput();
+    if (attempt.output.goalDeadlineCheckpoint) {
+      recentRecoveryFailuresByChat.delete(chatJid);
+      return attempt.output;
+    }
+
     // If the tool-call cap was hit, abort immediately without recovery.
     if (options.toolCallCap?.exceeded) {
       const duration = Date.now() - startTime;
@@ -754,6 +799,9 @@ export async function runAgentRecoveryPhase(options: RunAgentRecoveryPhaseOption
         failureCategory,
         classifier: decision.classifier,
         strategy: decision.strategy,
+        recoveryAttemptsUsed,
+        sawCompactionIntent: Boolean(attempt.snapshot.sawCompactionIntent),
+        turnId: runOptions.turnId,
       });
       if (guard.suppress) {
         effectiveDecision = {
@@ -810,12 +858,16 @@ export async function runAgentRecoveryPhase(options: RunAgentRecoveryPhaseOption
         : null;
       writeAgentLog(options.logsDir, chatJid, duration, false, null, finalErrorText, recoveryMeta);
       if (recoveryAttemptsUsed > 0 || effectiveDecision.classifier === "recovery_suppressed") {
+        const recoverySuppressedReason = effectiveDecision.classifier === "recovery_suppressed"
+          ? effectiveDecision.reason
+          : null;
         emitAgentSessionEvent(runOptions.onEvent, {
           type: "recovery_end",
           outcome: "exhausted",
           attemptsUsed: recoveryAttemptsUsed,
           classifier: finalClassifier ?? effectiveDecision.classifier,
-          errorMessage: finalErrorText,
+          errorMessage: recoverySuppressedReason ?? finalErrorText,
+          ...(recoverySuppressedReason ? { recoverySuppressedReason } : {}),
         });
       }
       if (recoveryMeta) {
@@ -891,6 +943,7 @@ export async function runAgentRecoveryPhase(options: RunAgentRecoveryPhaseOption
       });
       await sleep(retryDelayMs);
     }
+    if (options.isCancelled?.()) return cancelledOutput();
 
     // AgentSession persists the user message before invoking the provider.
     // Replaying the original text after a failed attempt duplicates the
@@ -909,12 +962,14 @@ export async function runAgentRecoveryPhase(options: RunAgentRecoveryPhaseOption
 
 
     if (effectiveDecision.strategy === "compact_then_retry") {
+      if (options.isCancelled?.()) return cancelledOutput();
       pauseRecoveryBudget();
       const compactionResult = await runRecoveryCompaction(activeSession, chatJid, runOptions, options);
       heartbeatTrackedPhase(chatJid, "preprompt_compaction", {
         eventType: "recovery_compaction",
         attempt: recoveryAttemptsUsed,
       });
+      if (options.isCancelled?.()) return cancelledOutput();
       if (!compactionResult.ok) {
         const compactionFailureCategory = classifyOpaqueAgentFailure(compactionResult.errorMessage);
         const compactDecision = decideAutomaticRecovery({
@@ -1010,6 +1065,8 @@ export async function runAgentRecoveryPhase(options: RunAgentRecoveryPhaseOption
             ),
           };
         }
+      } else if (!compactionResult.stillOverThreshold) {
+        successfulRecoveryCompaction = true;
       } else if (compactionResult.stillOverThreshold) {
         const reason = "Recovery compaction completed but the session remains above the context threshold.";
         if (!options.rotateAfterInsufficientCompaction) {

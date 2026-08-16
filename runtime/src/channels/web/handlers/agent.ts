@@ -9,6 +9,7 @@
  */
 
 import type { WebChannelLike } from "../core/web-channel-contracts.js";
+import type { AgentMessageAcceptanceHandler } from "../messaging/agent-message-acceptance.js";
 import {
   getIdentityConfig,
   getRoutingConfig,
@@ -17,12 +18,9 @@ import { parseControlCommand } from "../../../agent-control/index.js";
 import { isSlashCommandInvocation } from "../../../agent-pool/slash-command.js";
 import {
   RECOVERY_CONTINUATION_PROMPT,
+  TOOL_ENABLED_RECOVERY_CONTINUATION_PROMPT,
 } from "../../../agent-pool/context-pressure-retry.js";
-import {
-  PROTECTED_RECOVERY_CONTROL_LABEL,
-  buildProtectedRecoveryControlIntentBlock,
-  resolveProtectedRecoveryPrompt,
-} from "../../../agent-pool/protected-recovery-control-intent.js";
+import { resolveProtectedRecoveryPrompt } from "../../../agent-pool/protected-recovery-control-intent.js";
 import { getExtensionKvStore } from "../../../extension-kv-registry.js";
 import {
   normalizeAgentMessagePayload,
@@ -33,13 +31,34 @@ import { handleUiThemeCommand } from "../theming/ui-theme-commands.js";
 import { handleUiMetersCommand } from "../ui-meters-commands.js";
 import { getServerUiMetersConfig, setServerUiMetersConfig, setServerUiThemeConfig } from "../ui-state.js";
 import {
+  acceptStoredChatMessageSource,
+  blockChatOperation,
+  claimNextChatOperation,
+  completeChatOperation,
+  getAcceptedChatSource,
   getChatCursor,
+  getChatOperation,
+  getChatOperationDisposition,
+  getChatOperationIntentSources,
+  getGoalContinuationCarriedIntentSources,
+  getGoalContinuationLineage,
+  getProtectedContinuationRootSource,
+  getChatPreflight,
   getInflightMessageId,
+  getMessageByRowId,
   getMessageRowIdById,
   getDb,
   rollbackChatRunWithError,
   rollbackInflightRun,
+  rollbackInflightRunForCompactionConflict,
+  peekNextAcceptedChatSource,
+  registerChatOperationIntent,
+  resumeChatOperation,
   setChatCursor,
+  waitChatOperation,
+  type ChatOperationOutcome,
+  type ChatOperationOwner,
+  type ChatOperationState,
 } from "../../../db.js";
 import { detectChannel, formatMessages, formatOutbound } from "../../../router.js";
 import { createAgentProfileBuilder } from "../agent/agent-utils.js";
@@ -48,7 +67,7 @@ import { broadcastInteractionUpdated } from "../cards/interaction-service.js";
 import { storeAgentTurn } from "../messaging/agent-message-store.js";
 import { finalizeSuccessfulProcessChatRun, persistIntermediateProcessChatTurn } from "../runtime/process-chat-finalization-runtime.js";
 import { createProcessChatStreamingRuntime } from "../runtime/process-chat-streaming-runtime.js";
-import { runProcessChatPreflight } from "../runtime/process-chat-preflight-runtime.js";
+import { runDurableOperationPreflight, runProcessChatPreflight } from "../runtime/process-chat-preflight-runtime.js";
 import {
   MODEL_COMMAND_TYPES,
   executeDeferredControlCommand,
@@ -65,15 +84,100 @@ import "../../../extensions/generic-tool-status-hints.js";
 import { createUuid } from "../../../utils/ids.js";
 import { createLogger, debugSuppressedError } from "../../../utils/logger.js";
 import type { AttachmentInfo } from "../../../agent-pool/attachments.js";
-import type { AgentFailureCategory } from "../../../agent-pool/contracts.js";
+import type { NewMessage } from "../../../types.js";
+import type { AgentFailureCategory, AgentOutput } from "../../../agent-pool/contracts.js";
 import { classifyOpaqueAgentFailure } from "../../../agent-pool/automatic-recovery.js";
 import { cancelScheduledIdleAutoCompaction } from "../../../agent-pool/compaction.js";
 import { DEFAULT_BASE_RETRY_MS, getRetryAtIso } from "../../../queue/retry-policy.js";
 import { formatProviderError } from "./provider-error-format.js";
 import { endTrackedPhase } from "../../../runtime/progress-watchdog.js";
+import { getAddonGoalDeadlineCheckpointProvider, type AddonGoalDeadlineCheckpointLease } from "../../../addons/goal-deadline-checkpoint-provider.js";
+import { getGoalDeadlineCheckpointReserveMs } from "../../../agent-pool/turn-coordinator.js";
 
 const log = createLogger("web.handlers.agent");
 const TOOL_BUDGET_CONTINUATION_EXTENSION_ID = "piclaw.tool-budget-continuation";
+
+function loadDurableSourceMessage(chatJid: string, messageId: string): NewMessage | null {
+  const row = getDb().prepare(`SELECT rowid, id, chat_jid, sender, sender_name, content, screen_hint,
+    content_blocks, link_previews, thread_id, timestamp, is_from_me, is_bot_message
+    FROM messages WHERE chat_jid = ? AND id = ?`).get(chatJid, messageId) as {
+      rowid: number;
+      id: string;
+      chat_jid: string;
+      sender: string;
+      sender_name: string;
+      content: string;
+      screen_hint: string | null;
+      content_blocks: string | null;
+      link_previews: string | null;
+      thread_id: number | null;
+      timestamp: string;
+      is_from_me: number;
+      is_bot_message: number;
+    } | undefined;
+  if (!row) return null;
+  const parseArray = (value: string | null): unknown[] | undefined => {
+    if (!value) return undefined;
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  return {
+    id: row.id,
+    chat_jid: row.chat_jid,
+    sender: row.sender,
+    sender_name: row.sender_name,
+    content: row.content,
+    screen_hint: row.screen_hint,
+    content_blocks: parseArray(row.content_blocks),
+    link_previews: parseArray(row.link_previews),
+    thread_id: row.thread_id,
+    timestamp: row.timestamp,
+    is_from_me: row.is_from_me === 1,
+    is_bot_message: row.is_bot_message === 1,
+  };
+}
+
+function messagePrecedes(left: NewMessage, right: NewMessage): boolean {
+  if (left.timestamp !== right.timestamp) return left.timestamp < right.timestamp;
+  const leftRowId = getMessageRowIdById(left.chat_jid, left.id) ?? Number.MAX_SAFE_INTEGER;
+  const rightRowId = getMessageRowIdById(right.chat_jid, right.id) ?? Number.MAX_SAFE_INTEGER;
+  return leftRowId < rightRowId;
+}
+
+function durableOperationOwner(operation: ChatOperationState): ChatOperationOwner {
+  return {
+    operationId: operation.operationId,
+    sourceSeq: operation.sourceSeq,
+    phase: operation.phase,
+    generation: operation.generation,
+  };
+}
+
+function completeCancelledDurableOperation(
+  chatJid: string,
+  operation: ChatOperationState,
+  provenance: string,
+): boolean {
+  if (!operation.cancellation) return false;
+  const completed = completeChatOperation(chatJid, {
+    owner: durableOperationOwner(operation),
+    outcome: "cancelled",
+    cause: operation.cancellation.cause,
+    provenance,
+    createdAt: new Date().toISOString(),
+    intentDispositions: getChatOperationIntentSources(operation.operationId).map((intent) => ({
+      sourceSeq: intent.sourceSeq,
+      outcome: "cancelled" as const,
+      cause: operation.cancellation!.cause,
+      provenance,
+    })),
+  });
+  return completed.status === "completed" || completed.status === "repeated";
+}
 
 function reserveContinuation(extensionId: string, chatJid: string, threadKey: string): boolean {
   const kv = getExtensionKvStore();
@@ -569,7 +673,8 @@ export async function handleAgentMessage(
   req: Request,
   pathname: string,
   chatJid: string,
-  defaultAgentId: string
+  defaultAgentId: string,
+  onAccepted?: AgentMessageAcceptanceHandler,
 ): Promise<Response> {
   const agentId = pathname.split("/")[2] || defaultAgentId;
   const browserObservability = getBrowserObservabilityContext(req);
@@ -665,7 +770,7 @@ export async function handleAgentMessage(
       }),
     });
 
-    const forwardRes = await handleAgentMessage(channel, forwardReq, pathname, mentionTarget.chat_jid, defaultAgentId);
+    const forwardRes = await handleAgentMessage(channel, forwardReq, pathname, mentionTarget.chat_jid, defaultAgentId, onAccepted);
     if (!forwardRes.ok) {
       return forwardRes;
     }
@@ -836,6 +941,32 @@ export async function handleAgentMessage(
   }
 
   if (command?.type === "abort" && !hasAttachments) {
+    const activeOperation = getChatOperation(chatJid);
+    if (activeOperation) {
+      const result = await channel.agentPool.cancelOperationAndAbort(
+        chatJid,
+        activeOperation.operationId,
+        "user_abort",
+      );
+      if (result.status === "cancelled") channel.resumeChat(chatJid);
+      return channel.json(
+        {
+          thread_id: null,
+          command: {
+            status: result.status === "cancelled" ? "success" : "error",
+            message: result.status === "cancelled"
+              ? "Operation cancellation persisted."
+              : "The active operation changed before cancellation; no action was taken.",
+            cancellation_status: result.status,
+            physically_aborted: result.physicallyAborted,
+          },
+          ui_only: true,
+          immediate: isActive,
+        },
+        200,
+      );
+    }
+
     const result = await channel.agentPool.applyControlCommand(chatJid, command);
     return channel.json(
       {
@@ -936,14 +1067,50 @@ export async function handleAgentMessage(
     return response;
   }
 
-  const interaction = storeAgentUserMessage(channel, chatJid, {
-    content,
-    mediaIds: normalized.mediaIds,
-    contentBlocks: normalized.contentBlocks,
-    linkPreviews: normalized.linkPreviews,
-    threadId: normalized.threadId,
-    screenHint: normalized.screenHint,
-  });
+  const durableDirectNormal = new URL(req.url).hostname !== "internal"
+    && !command
+    && !themeCommand
+    && !metersCommand
+    && !isSettingsCommand
+    && !isSlashCommandInvocation(trimmed)
+    && requestMode !== "steer"
+    && !isActive
+    && !hasQueuedBacklog;
+  let interaction: ReturnType<typeof storeAgentUserMessage> = null;
+  try {
+    if (durableDirectNormal) {
+      interaction = getDb().transaction(() => {
+        const stored = storeAgentUserMessage(channel, chatJid, {
+          content,
+          mediaIds: normalized.mediaIds,
+          contentBlocks: normalized.contentBlocks,
+          linkPreviews: normalized.linkPreviews,
+          threadId: normalized.threadId,
+          screenHint: normalized.screenHint,
+        });
+        if (!stored) throw new Error("Failed to store durable web message");
+        acceptStoredChatMessageSource(chatJid, stored.id);
+        return stored;
+      }).immediate();
+    } else {
+      interaction = storeAgentUserMessage(channel, chatJid, {
+        content,
+        mediaIds: normalized.mediaIds,
+        contentBlocks: normalized.contentBlocks,
+        linkPreviews: normalized.linkPreviews,
+        threadId: normalized.threadId,
+        screenHint: normalized.screenHint,
+      });
+    }
+  } catch (error) {
+    log.error("Failed to persist accepted web message", {
+      operation: "handle_agent_message.accept_failed",
+      chatJid,
+      durableDirectNormal,
+      err: error,
+    });
+    return channel.json({ error: "Failed to store message" }, 500);
+  }
 
   if (!interaction) return channel.json({ error: "Failed to store message" }, 500);
 
@@ -958,6 +1125,15 @@ export async function handleAgentMessage(
   };
 
   let threadId = resolveThreadId(normalized.threadId, interaction.id);
+  onAccepted?.({
+    chat_jid: chatJid,
+    row_id: interaction.id,
+    // Busy steer handling may rethread this row onto the inflight root after
+    // acceptance, so do not expose the provisional self-root as final metadata.
+    thread_id: requestMode === "steer" ? null : threadId ?? null,
+    accepted_at: interaction.timestamp,
+    created: true,
+  });
 
   const identity = getIdentityConfig();
   const withAgentProfile = createAgentProfileBuilder(
@@ -1065,7 +1241,24 @@ export async function handleAgentMessage(
   };
 
   const queueSteerMessage = async (source?: string): Promise<Response | null> => {
-    const steerResult = await channel.agentPool.queueStreamingMessage(chatJid, content, "steer");
+    const activeOperation = getChatOperation(chatJid);
+    const persistedMessageId = interaction.id
+      ? (getDb().prepare("SELECT id FROM messages WHERE rowid = ?").get(interaction.id) as { id: string } | undefined)?.id ?? null
+      : null;
+    const steerResult = await channel.agentPool.queueStreamingMessage(chatJid, content, "steer", activeOperation && persistedMessageId
+      ? {
+          operationOwner: durableOperationOwner(activeOperation),
+          beforeQueue: () => {
+            const registered = registerChatOperationIntent(chatJid, durableOperationOwner(activeOperation), {
+              sourceKind: "steer",
+              sourceId: persistedMessageId,
+              acceptedAt: interaction.timestamp,
+              payloadRef: `message:${persistedMessageId}`,
+            });
+            if (registered.status === "rejected") throw new Error(`Steer intent ownership rejected: ${registered.reason}`);
+          },
+        }
+      : {});
     if (!steerResult.queued) {
       return null;
     }
@@ -1370,28 +1563,75 @@ export async function processChat(
   browserObservability?: BrowserObservabilityContext,
 ): Promise<void> {
   const prevCursor = getChatCursor(chatJid);
-  const selection = selectProcessChatMessage({
-    chatJid,
-    prevCursor,
-    threadRootId,
-  });
+  const selection = selectProcessChatMessage({ chatJid, prevCursor, threadRootId });
+  const existingOperation = getChatOperation(chatJid);
+  const nextAcceptedSource = existingOperation ? null : peekNextAcceptedChatSource(chatJid);
+  const nextAcceptedMessage = nextAcceptedSource?.sourceKind === "message"
+    ? loadDurableSourceMessage(chatJid, nextAcceptedSource.sourceId)
+    : null;
+  const earlierLegacyMessage = !existingOperation
+    && nextAcceptedMessage
+    && selection.kind === "message"
+    && selection.currentMessage.id !== nextAcceptedMessage.id
+    && messagePrecedes(selection.currentMessage, nextAcceptedMessage);
+  const shouldClaimDurableSource = Boolean(existingOperation)
+    || Boolean(nextAcceptedSource?.sourceKind === "protected_continuation")
+    || Boolean(nextAcceptedSource?.sourceKind === "goal_continuation")
+    || Boolean(nextAcceptedSource?.sourceKind === "message" && !earlierLegacyMessage);
+  const operationClaim = shouldClaimDurableSource ? claimNextChatOperation(chatJid) : null;
+  let durableOperation = operationClaim?.status === "claimed" || operationClaim?.status === "existing"
+    ? operationClaim.operation
+    : null;
+  const durableSource = operationClaim?.status === "claimed" || operationClaim?.status === "existing"
+    ? operationClaim.source
+    : null;
+  if (durableOperation && durableSource?.sourceKind !== "message"
+    && durableSource?.sourceKind !== "protected_continuation"
+    && durableSource?.sourceKind !== "goal_continuation") {
+    log.warn("Durable prompt consumer refused an unsupported source", {
+      operation: "process_chat.operation_source_not_supported",
+      chatJid,
+      sourceKind: durableSource?.sourceKind ?? null,
+      sourceSeq: durableSource?.sourceSeq ?? null,
+    });
+    return;
+  }
+  if (durableOperation?.phase === "waiting") {
+    const resumed = resumeChatOperation(chatJid, durableOperationOwner(durableOperation));
+    if (resumed.status !== "applied") return;
+    durableOperation = resumed.operation;
+  }
+  if (durableOperation?.cancellation) {
+    if (completeCancelledDurableOperation(chatJid, durableOperation, "process_chat_cancelled_frontier")) {
+      channel.resumeChat(chatJid);
+    }
+    return;
+  }
+  if (durableOperation?.phase === "blocked") return;
 
-  if (selection.kind === "no_messages") {
+  const activePreflight = durableOperation ? null : getChatPreflight(chatJid);
+  if (activePreflight) {
+    log.info("Deferring chat processor to active preflight owner", {
+      operation: "process_chat.preflight_owned",
+      chatJid,
+      messageId: activePreflight.messageId,
+      startedAt: activePreflight.startedAt,
+    });
+    return;
+  }
+
+  if (!durableOperation && selection.kind === "no_messages") {
     log.info("processChat found no pending messages", {
       operation: "process_chat.no_pending_messages",
       chatJid,
       cursor: prevCursor,
       threadRootId: threadRootId ?? null,
     });
-    await materializeDeferredFollowups({
-      channel,
-      chatJid,
-      agentId,
-    });
+    await materializeDeferredFollowups({ channel, chatJid, agentId });
     return;
   }
 
-  if (selection.kind === "stale_failed_run_cleared") {
+  if (!durableOperation && selection.kind === "stale_failed_run_cleared") {
     log.info("processChat clearing stale failed-run marker without replay", {
       operation: "process_chat.clear_failed_run_without_replay",
       chatJid,
@@ -1401,24 +1641,84 @@ export async function processChat(
       failedMessageId: selection.failedRun.messageId,
       pendingMessageCount: selection.pendingMessages.length,
     });
-    if (selection.shouldResume) {
-      channel.resumeChat(chatJid);
-    } else {
-      await materializeDeferredFollowups({
-        channel,
-        chatJid,
-        agentId,
-      });
-    }
+    if (selection.shouldResume) channel.resumeChat(chatJid);
+    else await materializeDeferredFollowups({ channel, chatJid, agentId });
     return;
   }
 
-  const {
-    pendingMessages: messages,
-    currentMessage,
-    messageThreadId,
-    effectiveThreadRootId,
-  } = selection;
+  const protectedContinuationRoot = durableSource?.sourceKind === "protected_continuation"
+    ? getProtectedContinuationRootSource(durableSource)
+    : null;
+  const goalContinuationLineage = durableSource?.sourceKind === "goal_continuation"
+    ? getGoalContinuationLineage(durableSource)
+    : null;
+  const goalContinuationRoot = goalContinuationLineage
+    ? getAcceptedChatSource(goalContinuationLineage.rootSourceSeq)
+    : null;
+  const durableMessageId = durableSource?.sourceKind === "message"
+    ? durableSource.sourceId
+    : protectedContinuationRoot?.frontierMessageId ?? goalContinuationRoot?.frontierMessageId;
+  const claimedMessage = durableMessageId ? loadDurableSourceMessage(chatJid, durableMessageId) : null;
+  if (durableOperation && !claimedMessage) {
+    if (durableSource?.sourceKind === "protected_continuation") {
+      const createdAt = new Date().toISOString();
+      const artifactId = createUuid("message");
+      const completed = completeChatOperation(chatJid, {
+        owner: durableOperationOwner(durableOperation),
+        outcome: "failed",
+        cause: "protected_continuation_invalid_lineage",
+        provenance: "web_process_chat_protected_refusal",
+        createdAt,
+        intentDispositions: getChatOperationIntentSources(durableOperation.operationId).map((intent) => ({
+          sourceSeq: intent.sourceSeq,
+          outcome: "failed" as const,
+          cause: "protected_continuation_invalid_lineage",
+          provenance: "web_process_chat_protected_refusal",
+        })),
+        artifact: { message: {
+          id: artifactId,
+          chat_jid: chatJid,
+          sender: "web-agent",
+          sender_name: getIdentityConfig().assistantName,
+          content: "Protected recovery continuation could not be resumed because its source lineage is invalid. Retry the original request manually.",
+          timestamp: createdAt,
+          is_from_me: false,
+          is_bot_message: true,
+          is_terminal_agent_reply: true,
+          content_blocks: [buildTurnOutcomeMarker({
+            kind: "recovery",
+            label: "recovery",
+            title: "Protected continuation refused",
+            detail: "The immutable source lineage is missing or invalid. Retry the original request manually.",
+            severity: "error",
+          })],
+        } },
+      });
+      if (completed.status === "completed" || completed.status === "repeated") {
+        const rowId = getMessageRowIdById(chatJid, artifactId);
+        const interaction = rowId ? getMessageByRowId(chatJid, rowId) : null;
+        if (interaction) channel.broadcastEvent("new_post", interaction);
+        channel.resumeChat(chatJid);
+      }
+    } else {
+      blockChatOperation(chatJid, durableOperationOwner(durableOperation));
+    }
+    log.error("Claimed durable prompt source is missing or invalid", {
+      operation: "process_chat.operation_source_missing",
+      chatJid,
+      sourceKind: durableSource?.sourceKind ?? null,
+      sourceSeq: durableSource?.sourceSeq ?? null,
+      sourceId: durableSource?.sourceId ?? null,
+    });
+    return;
+  }
+  if (!durableOperation && selection.kind !== "message") return;
+
+  const messages = selection.pendingMessages;
+  const currentMessage = claimedMessage ?? (selection.kind === "message" ? selection.currentMessage : null);
+  if (!currentMessage) return;
+  const messageThreadId = currentMessage.thread_id ?? null;
+  const effectiveThreadRootId = messageThreadId ?? threadRootId ?? null;
 
   log.info("processChat selected next pending message", {
     operation: "process_chat.select_message",
@@ -1459,16 +1759,75 @@ export async function processChat(
   }
 
   const channelName = detectChannel(chatJid);
-  const protectedRecoveryPrompt = resolveProtectedRecoveryPrompt(currentMessage);
-  const promptMessage = protectedRecoveryPrompt
-    ? { ...currentMessage, content: protectedRecoveryPrompt }
-    : currentMessage;
-  const prompt = formatMessages([promptMessage], channelName, chatJid);
+  const durableProtectedContinuation = durableSource?.sourceKind === "protected_continuation";
+  const durableGoalContinuation = durableSource?.sourceKind === "goal_continuation";
+  const goalProvider = durableGoalContinuation ? getAddonGoalDeadlineCheckpointProvider() : null;
+  const goalContinuation = durableGoalContinuation && goalContinuationLineage && goalProvider
+    ? goalProvider.resolveContinuation({
+        chatJid,
+        goalId: goalContinuationLineage.goalId,
+        checkpointId: goalContinuationLineage.checkpointId,
+        generation: goalContinuationLineage.generation,
+      })
+    : null;
+  if (durableGoalContinuation && goalContinuation?.status !== "continue") {
+    if (!goalProvider || !goalContinuationLineage) {
+      blockChatOperation(chatJid, durableOperationOwner(durableOperation!));
+    } else {
+      const completed = completeChatOperation(chatJid, {
+        owner: durableOperationOwner(durableOperation!),
+        outcome: "skipped",
+        cause: "goal_continuation_no_longer_active",
+        provenance: "web_process_chat_goal_continuation",
+        createdAt: new Date().toISOString(),
+        intentDispositions: getChatOperationIntentSources(durableOperation!.operationId).map((intent) => ({
+          sourceSeq: intent.sourceSeq,
+          outcome: "skipped" as const,
+          cause: "goal_continuation_no_longer_active",
+          provenance: "web_process_chat_goal_continuation",
+        })),
+      });
+      if (completed.status === "completed" || completed.status === "repeated") channel.resumeChat(chatJid);
+    }
+    return;
+  }
+  const protectedRecoveryPrompt = durableProtectedContinuation
+    ? TOOL_ENABLED_RECOVERY_CONTINUATION_PROMPT
+    : resolveProtectedRecoveryPrompt(currentMessage);
+  const promptMessage = durableGoalContinuation && goalContinuation?.status === "continue"
+    ? { ...currentMessage, content: goalContinuation.content }
+    : protectedRecoveryPrompt
+      ? { ...currentMessage, content: protectedRecoveryPrompt }
+      : currentMessage;
+  const carriedGoalSteers = durableGoalContinuation && durableSource
+    ? getGoalContinuationCarriedIntentSources(durableSource.sourceSeq)
+      .map((intent) => intent.payloadRef.startsWith("message:")
+        ? loadDurableSourceMessage(chatJid, intent.payloadRef.slice("message:".length))
+        : null)
+      .filter((message): message is NewMessage => Boolean(message))
+    : [];
+  if (durableGoalContinuation && durableSource
+    && carriedGoalSteers.length !== getGoalContinuationCarriedIntentSources(durableSource.sourceSeq).length) {
+    blockChatOperation(chatJid, durableOperationOwner(durableOperation!));
+    return;
+  }
+  const prompt = formatMessages([promptMessage, ...carriedGoalSteers], channelName, chatJid);
   const lastMessage = currentMessage;
   const runStartedAt = new Date().toISOString();
   const threadId = lastMessage.timestamp;
 
   const turnId = createUuid("turn");
+  if (durableGoalContinuation && goalContinuationLineage) {
+    channel.broadcastEvent("goal_deadline_continuation_claimed", {
+      chat_jid: chatJid,
+      checkpoint_id: goalContinuationLineage.checkpointId,
+      old_turn_id: goalContinuationLineage.oldTurnId,
+      new_turn_id: turnId,
+      source_seq: durableSource?.sourceSeq ?? null,
+      generation: goalContinuationLineage.generation,
+      goal_id: goalContinuationLineage.goalId,
+    });
+  }
   const streamRuntime = await createProcessChatStreamingRuntime({
     channel, chatJid, agentId, threadId, turnId, runStartedAt, sourceMessageId: lastMessage.id ?? null,
     withResolvedToolStatusHints, withAgentStatusProgressMetadata,
@@ -1478,21 +1837,117 @@ export async function processChat(
   let turnCount = 0;
   let hadIntermediateOutput = false;
   let persistedIntermediateOutput = false;
+  let lastPersistedIntermediateRowId: number | null = null;
   let intermediatePersistFailed = false;
   const resolvedThreadRootId = resolveThreadRootId(channel, chatJid, currentMessage.id ?? "", effectiveThreadRootId);
 
-  const preflight = await runProcessChatPreflight({
-    channel, chatJid, agentId, message: { id: lastMessage.id, timestamp: lastMessage.timestamp }, prevCursor, effectiveThreadRootId: effectiveThreadRootId ?? null, turnId, runStartedAt, browserObservability,
-    streamingHandler: trackedStreamingHandler, compactionState: streamState,
-    enqueueResume: (root) => enqueueProcessChatAfterCompaction(channel, chatJid, agentId, lastMessage.id, root, browserObservability),
-  });
-  if (preflight === "deferred") return;
+  if (durableOperation) {
+    const preflight = await runDurableOperationPreflight({
+      channel, chatJid, agentId, message: { id: lastMessage.id, timestamp: lastMessage.timestamp },
+      operation: durableOperation, effectiveThreadRootId: effectiveThreadRootId ?? null,
+      turnId, browserObservability, streamingHandler: trackedStreamingHandler, compactionState: streamState,
+      enqueueResume: (root) => enqueueProcessChatAfterCompaction(channel, chatJid, agentId, lastMessage.id, root, browserObservability),
+    });
+    if (preflight.status === "deferred") return;
+    durableOperation = preflight.operation;
+  } else {
+    const preflight = await runProcessChatPreflight({
+      channel, chatJid, agentId, message: { id: lastMessage.id, timestamp: lastMessage.timestamp }, prevCursor, effectiveThreadRootId: effectiveThreadRootId ?? null, turnId, runStartedAt, browserObservability,
+      streamingHandler: trackedStreamingHandler, compactionState: streamState,
+      enqueueResume: (root) => enqueueProcessChatAfterCompaction(channel, chatJid, agentId, lastMessage.id, root, browserObservability),
+    });
+    if (preflight === "deferred") return;
+  }
 
   let shouldRemoveStaleProtectedContinuation = false;
+  let durableOperationCompleted = false;
+  const blockFailedRun = (failed: Parameters<typeof rollbackChatRunWithError>[1]): void => {
+    if (!durableOperation) {
+      rollbackChatRunWithError(chatJid, failed);
+      return;
+    }
+    const current = getChatOperation(chatJid);
+    if (!current || current.operationId !== durableOperation.operationId) return;
+    const blocked = blockChatOperation(chatJid, durableOperationOwner(current));
+    if (blocked.status === "applied") durableOperation = blocked.operation;
+  };
+  const deferDurableRetry = (legacyRollback: () => void): void => {
+    if (!durableOperation) {
+      legacyRollback();
+      return;
+    }
+    const current = getChatOperation(chatJid);
+    if (!current || current.operationId !== durableOperation.operationId) return;
+    const waiting = waitChatOperation(chatJid, durableOperationOwner(current));
+    if (waiting.status === "applied") durableOperation = waiting.operation;
+  };
+  const commitDurableTerminal = (
+    rowId: number,
+    outcome: ChatOperationOutcome,
+    cause: string,
+    provenance: string,
+    protectedSuccessorRootSourceSeq?: number,
+  ): boolean => {
+    if (!durableOperation) return true;
+    const message = getDb().prepare("SELECT id FROM messages WHERE chat_jid = ? AND rowid = ?")
+      .get(chatJid, rowId) as { id: string } | undefined;
+    if (!message) return false;
+    try {
+      const completed = completeChatOperation(chatJid, {
+        owner: durableOperationOwner(durableOperation),
+        outcome,
+        cause,
+        provenance,
+        createdAt: new Date().toISOString(),
+        artifact: { messageId: message.id },
+        intentDispositions: getChatOperationIntentSources(durableOperation.operationId).map((intent) => ({
+          sourceSeq: intent.sourceSeq,
+          outcome: "succeeded" as const,
+          cause: "steer_applied",
+          provenance,
+        })),
+        ...(protectedSuccessorRootSourceSeq
+          ? { successor: { sourceKind: "protected_continuation" as const, rootSourceSeq: protectedSuccessorRootSourceSeq } }
+          : {}),
+      });
+      durableOperationCompleted = completed.status === "completed" || completed.status === "repeated";
+      if (!durableOperationCompleted) {
+        log.warn("Durable terminal completion lost operation ownership", {
+          operation: "process_chat.operation_completion_rejected",
+          chatJid,
+          operationId: durableOperation.operationId,
+          sourceSeq: durableOperation.sourceSeq,
+          phase: durableOperation.phase,
+          generation: durableOperation.generation,
+          reason: "reason" in completed ? completed.reason : "unknown",
+          observedOperation: "operation" in completed ? completed.operation : null,
+        });
+      }
+      return durableOperationCompleted;
+    } catch (error) {
+      log.error("Durable terminal completion failed after message persistence", {
+        operation: "process_chat.operation_completion_failed",
+        chatJid,
+        operationId: durableOperation.operationId,
+        sourceSeq: durableOperation.sourceSeq,
+        rowId,
+        err: error,
+      });
+      return false;
+    }
+  };
   const persistTerminalOutcome = (
     text: string,
     marker: Record<string, unknown> | null,
-    options: { critical?: boolean; additionalBlocks?: Array<Record<string, unknown>>; usage?: unknown } = {},
+    options: {
+      critical?: boolean;
+      additionalBlocks?: Array<Record<string, unknown>>;
+      usage?: unknown;
+      outcome?: ChatOperationOutcome;
+      cause?: string;
+      provenance?: string;
+      protectedSuccessorRootSourceSeq?: number;
+    } = {},
   ) => {
     // Capture thinking BEFORE broadcast via onMessageStored callback so a
     // fast client receiving the SSE agent_response event can immediately
@@ -1515,12 +1970,26 @@ export async function processChat(
         ...streamRuntime.buildThinkingRefBlocks(),
       ],
       onMessageStored: streamRuntime.persistThinkingForRow,
+      commitTerminal: durableOperation
+        ? (rowId) => commitDurableTerminal(
+            rowId,
+            options.outcome ?? "succeeded",
+            options.cause ?? "agent_completed",
+            options.provenance ?? "web_process_chat",
+            options.protectedSuccessorRootSourceSeq,
+          )
+        : undefined,
     });
   };
   const persistVisibleFailureOutcome = (
     markerBase: Record<string, unknown>,
     detail?: string,
-    options: { requireDraft?: boolean } = {},
+    options: {
+      requireDraft?: boolean;
+      outcome?: ChatOperationOutcome;
+      cause?: string;
+      provenance?: string;
+    } = {},
   ) => {
     const draft = channel.getBuffer(turnId, "draft");
     const draftText = typeof draft?.text === "string" ? draft.text.trim() : "";
@@ -1538,7 +2007,8 @@ export async function processChat(
       || markerClassifier === "budget_exhausted";
     const showDiagnosticWithoutDraft = (markerType === "timeout_marker"
       && markerClassifier === "budget_exhausted")
-      || markerKind === "context";
+      || markerKind === "context"
+      || markerClassifier === "recovery_suppressed";
     const text = buildFailureVisibleText({
       draftText,
       title,
@@ -1551,7 +2021,11 @@ export async function processChat(
       showDiagnosticWithoutDraft,
     });
 
-    return persistTerminalOutcome(text, marker);
+    return persistTerminalOutcome(text, marker, {
+      outcome: options.outcome ?? "failed",
+      cause: options.cause ?? (markerClassifier || markerKind || markerType || "agent_failure"),
+      provenance: options.provenance ?? "web_process_chat_failure",
+    });
   };
 
   const publishDraftFallback = (
@@ -1613,18 +2087,294 @@ export async function processChat(
     return persistVisibleFailureOutcome(markerBase, reason === "timeout" ? detail : undefined, options);
   };
 
-  const finalizeSuccessfulRun = async () => finalizeSuccessfulProcessChatRun({
-    channel,
-    emitter: trackedEmitter,
-    chatJid,
-    agentId,
-    turnId,
-    threadId,
-    prevCursor,
-    recovery: streamState.lastRecoveryMeta,
-  });
+  const finalizeSuccessfulRun = async (): Promise<void> => {
+    if (durableOperation && !durableOperationCompleted) {
+      blockFailedRun({
+        prevTs: prevCursor,
+        failedTs: lastMessage.timestamp,
+        messageId: lastMessage.id,
+        threadRootId: resolvedThreadRootId ?? null,
+        createdAt: new Date().toISOString(),
+      });
+      return;
+    }
+    await finalizeSuccessfulProcessChatRun({
+      channel,
+      emitter: trackedEmitter,
+      chatJid,
+      agentId,
+      turnId,
+      threadId,
+      prevCursor,
+      recovery: streamState.lastRecoveryMeta,
+      durableOperationCompleted,
+    });
+  };
 
+  let terminalOutputHandledInPromptLane = false;
+  let terminalOutputPersistedInPromptLane = false;
+  let goalDeadlineSettlementUnverified = false;
+  const persistSuccessfulOutputBeforeMaintenance = (terminalOutput: AgentOutput): boolean => {
+    terminalOutputHandledInPromptLane = true;
+    streamState.lastRecoveryMeta = terminalOutput.recovery || null;
+    shouldRemoveStaleProtectedContinuation = !terminalOutput.requiresToolEnabledContinuation;
+
+    if (durableOperation) {
+      const current = getChatOperation(chatJid);
+      if (!current || current.operationId !== durableOperation.operationId || current.cancellation) return false;
+    }
+
+    if (terminalOutput.status === "tool_complete") {
+      const draft = channel.getBuffer(turnId, "draft");
+      const draftText = typeof draft?.text === "string" ? draft.text.trim() : "";
+      const marker = buildTurnOutcomeMarker({
+        kind: "tool_complete",
+        label: "done",
+        title: "Completed via tools",
+        detail: draftText
+          ? "Turn finished after tool use — showing recovered draft."
+          : "Turn finished after tool use — no closing reply was emitted.",
+        severity: "info",
+        draftRecovered: Boolean(draftText),
+      });
+      const persisted = draftText
+        ? persistTerminalOutcome(draftText, marker, {
+            usage: terminalOutput.usage,
+            outcome: "tool_complete",
+            cause: "provider_tool_complete",
+            provenance: "web_process_chat",
+          })
+        : persistVisibleFailureOutcome(marker, undefined, {
+            outcome: "tool_complete",
+            cause: "provider_tool_complete",
+            provenance: "web_process_chat",
+          });
+      if (!persisted) {
+        blockFailedRun({
+          prevTs: prevCursor,
+          failedTs: lastMessage.timestamp,
+          messageId: lastMessage.id,
+          threadRootId: resolvedThreadRootId ?? null,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      return Boolean(persisted);
+    }
+
+    const finalAttachments = terminalOutput.attachments ?? [];
+    const hasOutput = Boolean(terminalOutput.result || finalAttachments.length > 0);
+    if (hasOutput) {
+      const stored = storeAgentTurn(channel, emitter, {
+        chatJid,
+        text: terminalOutput.result || "",
+        attachments: finalAttachments as AttachmentInfo[],
+        channelName,
+        threadId: resolvedThreadRootId,
+        skipPlaceholder: shouldRemoveStaleProtectedContinuation || turnCount === 0,
+        isTerminalAgentReply: true,
+        removeProtectedContinuationForSourceMessageId: shouldRemoveStaleProtectedContinuation
+          ? String(lastMessage.id || "").trim() || null
+          : null,
+        extraContentBlocks: [
+          streamRuntime.buildAgentTimingBlock(terminalOutput.usage),
+          ...(buildRecoveryMarkerBlocks(terminalOutput.recovery) ?? []),
+          ...streamRuntime.buildThinkingRefBlocks(),
+        ],
+        onMessageStored: streamRuntime.persistThinkingForRow,
+        commitTerminal: durableOperation
+          ? (rowId) => commitDurableTerminal(rowId, "succeeded", "agent_completed", "web_process_chat")
+          : undefined,
+      });
+      if (stored) return true;
+
+      const errorText = "Agent completed but terminal response could not be persisted.";
+      blockFailedRun({
+        prevTs: prevCursor,
+        failedTs: lastMessage.timestamp,
+        messageId: lastMessage.id,
+        threadRootId: resolvedThreadRootId ?? null,
+        createdAt: new Date().toISOString(),
+      });
+      trackedEmitter.status({
+        thread_id: threadId,
+        agent_id: agentId,
+        type: "error",
+        title: errorText,
+        turn_id: turnId,
+      });
+      return false;
+    }
+
+    const finalDraft = channel.getBuffer(turnId, "draft");
+    const hasDraftFallback = typeof finalDraft?.text === "string" && finalDraft.text.trim().length > 0;
+    if (hasDraftFallback && publishDraftFallback("empty-final")) return true;
+
+    if (persistedIntermediateOutput) {
+      if (!durableOperation) return true;
+      if (lastPersistedIntermediateRowId !== null && commitDurableTerminal(
+        lastPersistedIntermediateRowId,
+        "succeeded",
+        "intermediate_output_completed_run",
+        "web_process_chat_intermediate_completion",
+      )) return true;
+      blockFailedRun({
+        prevTs: prevCursor,
+        failedTs: lastMessage.timestamp,
+        messageId: lastMessage.id,
+        threadRootId: resolvedThreadRootId ?? null,
+        createdAt: new Date().toISOString(),
+      });
+      return false;
+    }
+
+    if (hadIntermediateOutput && intermediatePersistFailed) {
+      const errorText = "Agent produced intermediate output but it could not be persisted.";
+      blockFailedRun({
+        prevTs: prevCursor,
+        failedTs: lastMessage.timestamp,
+        messageId: lastMessage.id,
+        threadRootId: resolvedThreadRootId ?? null,
+        createdAt: new Date().toISOString(),
+      });
+      trackedEmitter.status({
+        thread_id: threadId,
+        agent_id: agentId,
+        type: "error",
+        title: errorText,
+        turn_id: turnId,
+      });
+      return false;
+    }
+
+    if (hasDraftFallback) {
+      const errorText = "Agent completed but draft response could not be persisted.";
+      blockFailedRun({
+        prevTs: prevCursor,
+        failedTs: lastMessage.timestamp,
+        messageId: lastMessage.id,
+        threadRootId: resolvedThreadRootId ?? null,
+        createdAt: new Date().toISOString(),
+      });
+      trackedEmitter.status({
+        thread_id: threadId,
+        agent_id: agentId,
+        type: "error",
+        title: errorText,
+        turn_id: turnId,
+      });
+      return false;
+    }
+
+    const originalContent = currentMessage.content || "";
+    const preview = originalContent.length > 120
+      ? originalContent.slice(0, 120) + "…"
+      : originalContent;
+    const recoveryIntent = streamRuntime.getActiveRecoveryIntent();
+    const recoveryLooksStalled = Boolean(streamState.lastRecoveryMeta?.exhausted)
+      || streamState.lastRecoveryOutcome === "exhausted"
+      || streamState.sawCompactionEvent
+      || streamState.sawRecoveryEvent
+      || recoveryIntent !== null
+      || Boolean(streamState.lastCompactionErrorMessage);
+
+    if (recoveryLooksStalled) {
+      const title = streamState.lastRecoveryMeta?.exhausted || streamState.lastRecoveryOutcome === "exhausted"
+        ? "Automatic recovery exhausted"
+        : streamState.lastCompactionErrorMessage
+          ? "Context compaction failed"
+          : recoveryIntent === "compaction"
+            ? "Context compaction did not complete"
+            : "Context recovery did not complete";
+      const detail = streamState.lastCompactionErrorMessage
+        ? streamState.lastCompactionErrorMessage
+        : streamState.lastRecoveryMeta?.lastClassifier
+          ? `Last recovery classifier: ${streamState.lastRecoveryMeta.lastClassifier}.`
+          : "The turn ended without a persisted reply while compaction or automatic recovery was in flight.";
+      log.warn("Agent completed without output after compaction/recovery activity", {
+        operation: "process_chat.no_output_recovery_stalled",
+        chatJid,
+        title,
+        sawCompactionEvent: streamState.sawCompactionEvent,
+        sawRecoveryEvent: streamState.sawRecoveryEvent,
+        recoveryIntent,
+        lastCompactionErrorMessage: streamState.lastCompactionErrorMessage,
+        recovery: streamState.lastRecoveryMeta,
+      });
+      const marker = buildTurnOutcomeMarker({
+        kind: streamState.lastCompactionErrorMessage ? "context" : "recovery",
+        label: streamState.lastCompactionErrorMessage ? "context" : "recovery",
+        title,
+        detail,
+        severity: "warning",
+        attemptsUsed: streamState.lastRecoveryMeta?.attemptsUsed,
+        classifier: streamState.lastRecoveryMeta?.lastClassifier ?? null,
+      });
+      const persisted = persistVisibleFailureOutcome(marker);
+      if (!persisted) {
+        blockFailedRun({
+          prevTs: prevCursor,
+          failedTs: lastMessage.timestamp,
+          messageId: lastMessage.id,
+          threadRootId: resolvedThreadRootId ?? null,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      trackedEmitter.status({
+        thread_id: threadId,
+        agent_id: agentId,
+        type: "error",
+        title,
+        detail,
+        turn_id: turnId,
+      });
+      return Boolean(persisted);
+    }
+
+    const title = "Agent produced no response";
+    const detail = "The model returned an empty reply before finalization.";
+    log.warn("Agent completed without output; marking run as failed", {
+      operation: "process_chat.no_output_blank_failed",
+      chatJid,
+      hadIntermediateOutput,
+      persistedIntermediateOutput,
+      hadDraft: false,
+      recovery: streamState.lastRecoveryMeta,
+    });
+    const marker = buildTurnOutcomeMarker({
+      kind: "blank_final",
+      label: "no reply",
+      title,
+      detail: preview ? `${detail} Prompt: ${preview}` : detail,
+      severity: "warning",
+      attemptsUsed: streamState.lastRecoveryMeta?.attemptsUsed,
+      classifier: streamState.lastRecoveryMeta?.lastClassifier ?? null,
+    });
+    const persisted = persistVisibleFailureOutcome(marker);
+    if (!persisted) {
+      blockFailedRun({
+        prevTs: prevCursor,
+        failedTs: lastMessage.timestamp,
+        messageId: lastMessage.id,
+        threadRootId: resolvedThreadRootId ?? null,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    trackedEmitter.status({
+      thread_id: threadId,
+      agent_id: agentId,
+      type: "error",
+      title,
+      detail,
+      turn_id: turnId,
+    });
+    return Boolean(persisted);
+  };
+
+  let goalDeadlineLease: AddonGoalDeadlineCheckpointLease | null = null;
+  const goalDeadlineProvider = durableOperation ? getAddonGoalDeadlineCheckpointProvider() : null;
+  const goalDeadlineReserveMs = goalDeadlineProvider ? getGoalDeadlineCheckpointReserveMs(timeoutMs) : 0;
   const output = await channel.agentPool.runAgent(prompt, chatJid, {
+    ...(durableOperation ? { operationOwner: durableOperationOwner(durableOperation) } : {}),
     timeoutMs,
     turnId,
     ...(browserObservability?.userId ? { userId: browserObservability.userId } : {}),
@@ -1632,13 +2382,318 @@ export async function processChat(
     ...(browserObservability?.clientId ? { clientId: browserObservability.clientId } : {}),
     skipPrePromptCompaction: true,
     scheduleIdleAutoCompaction: true,
-    deferToolEnabledContinuation: true,
-    protectedRecoveryContinuation: Boolean(protectedRecoveryPrompt),
+    protectedRecoveryContinuation: Boolean(protectedRecoveryPrompt) && !durableProtectedContinuation,
+    ...(durableOperation && (durableProtectedContinuation || !protectedRecoveryPrompt)
+      ? { protectedRecoveryHandoffMode: durableProtectedContinuation ? "durable_continuation" as const : "durable_externalize" as const }
+      : {}),
     onEvent: trackedStreamingHandler,
     onTurnDiscard: () => {
       clearCommittedDraft();
     },
+    onTerminalOutput: (terminalOutput) => {
+      try {
+        terminalOutputPersistedInPromptLane = persistSuccessfulOutputBeforeMaintenance(terminalOutput);
+        return terminalOutputPersistedInPromptLane;
+      } catch (error) {
+        terminalOutputHandledInPromptLane = true;
+        terminalOutputPersistedInPromptLane = false;
+        log.error("Terminal output callback failed while prompt lane was held", {
+          operation: "process_chat.terminal_output_callback_failed",
+          chatJid,
+          err: error,
+        });
+        blockFailedRun({
+          prevTs: prevCursor,
+          failedTs: lastMessage.timestamp,
+          messageId: lastMessage.id,
+          threadRootId: resolvedThreadRootId ?? null,
+          createdAt: new Date().toISOString(),
+        });
+        return false;
+      }
+    },
+    ...(durableOperation && goalDeadlineProvider && goalDeadlineReserveMs > 0
+      ? {
+          goalDeadlineCheckpoint: {
+            reserveMs: goalDeadlineReserveMs,
+            tryLatch: (latch: import("../../../agent-pool/contracts.js").GoalDeadlineCheckpointLatch) => {
+              const current = getChatOperation(chatJid);
+              if (!current || current.operationId !== durableOperation?.operationId || current.cancellation) return false;
+              goalDeadlineLease = goalDeadlineProvider.tryLatch({
+                chatJid,
+                operationId: current.operationId,
+                sourceSeq: current.sourceSeq,
+                operationGeneration: current.generation,
+                oldTurnId: latch.oldTurnId,
+                checkpointId: latch.checkpointId,
+                deadlineAt: latch.deadlineAt,
+              });
+              return Boolean(goalDeadlineLease);
+            },
+          },
+          onGoalDeadlineCheckpoint: async (evidence: import("../../../agent-pool/contracts.js").GoalDeadlineCheckpointEvidence) => {
+            terminalOutputHandledInPromptLane = true;
+            clearCommittedDraft();
+            const lease = goalDeadlineLease;
+            if (!lease) return false;
+            try {
+            if (lease.checkpointId !== evidence.checkpointId) return false;
+            const operation = getChatOperation(chatJid);
+            if (!operation || operation.operationId !== lease.operationId || operation.sourceSeq !== lease.sourceSeq) return false;
+            const source = getAcceptedChatSource(operation.sourceSeq);
+            if (!source) return false;
+            const initialResolution = goalDeadlineProvider.revalidate(lease);
+            const settledBeforeDeadline = evidence.settlement === "idle"
+              && Date.parse(evidence.settledAt) <= Date.parse(evidence.deadlineAt);
+            if (!settledBeforeDeadline) {
+              goalDeadlineSettlementUnverified = true;
+              if (!operation.cancellation) {
+                blockFailedRun({
+                  prevTs: prevCursor,
+                  failedTs: lastMessage.timestamp,
+                  messageId: lastMessage.id,
+                  threadRootId: resolvedThreadRootId ?? null,
+                  createdAt: new Date().toISOString(),
+                });
+              }
+              trackedEmitter.status({
+                thread_id: threadId,
+                agent_id: agentId,
+                type: "error",
+                title: "Goal deadline checkpoint stopped",
+                detail: evidence.abortError || "The old turn did not settle safely; no continuation was scheduled.",
+                turn_id: turnId,
+              });
+              return false;
+            }
+            const intents = getChatOperationIntentSources(operation.operationId);
+            const intentMessages = intents.map((intent) => {
+              if (intent.sourceKind !== "steer" || !intent.payloadRef.startsWith("message:")) return null;
+              const messageId = intent.payloadRef.slice("message:".length);
+              return getDb().prepare(`SELECT content, is_steering_message FROM messages WHERE chat_jid = ? AND id = ?`)
+                .get(chatJid, messageId) as { content: string; is_steering_message: number } | undefined ?? null;
+            });
+            const cancellation = operation.cancellation;
+            const allIntentPayloadsValid = intentMessages.every(Boolean);
+            let appliedCount = intents.length - evidence.pendingSteering.length;
+            const pendingMatchesSuffix = allIntentPayloadsValid && appliedCount >= 0
+              && evidence.pendingFollowUps.length === 0
+              && evidence.pendingSteering.every((text, index) => {
+                const row = intentMessages[appliedCount + index];
+                return row?.is_steering_message === 1 && row.content === text;
+              });
+            const steerAccountingValid = settledBeforeDeadline && pendingMatchesSuffix
+              && !intentMessages.slice(0, Math.max(0, appliedCount)).some((row) => row?.is_steering_message !== 1);
+            if (!steerAccountingValid) appliedCount = -1;
+            const canContinue = !cancellation && initialResolution.action === "continue" && appliedCount >= 0;
+            const createdAt = new Date().toISOString();
+            const marker = buildTurnOutcomeMarker({
+              kind: "recovery",
+              label: canContinue ? "checkpoint" : "checkpoint failed",
+              title: canContinue ? "Goal progress checkpointed" : "Goal deadline checkpoint stopped",
+              detail: canContinue
+                ? "The superseded turn settled before its deadline and one ordinary tool-enabled continuation was scheduled."
+                : evidence.abortError || "The old turn or its accepted steering could not be settled safely; no continuation worker was created.",
+              severity: canContinue ? "info" : "error",
+            });
+            const visibleText = initialResolution.action === "complete" || initialResolution.action === "stop"
+              ? initialResolution.visibleText
+              : canContinue
+                ? initialResolution.visibleText
+                : "Goal deadline checkpoint could not safely schedule a continuation.";
+            const artifactId = createUuid("message");
+            const currentLineage = source.sourceKind === "goal_continuation" ? getGoalContinuationLineage(source) : null;
+            const rootSourceSeq = currentLineage?.rootSourceSeq
+              ?? (source.sourceKind === "protected_continuation" ? getProtectedContinuationRootSource(source)?.sourceSeq : null)
+              ?? source.sourceSeq;
+            const parentGeneration = currentLineage?.generation ?? 0;
+            const carriedIntentSourceSeqs = canContinue ? intents.slice(appliedCount).map((intent) => intent.sourceSeq) : [];
+            const provenance = "web_process_chat_goal_deadline_checkpoint";
+            const resolutionSignature = JSON.stringify(initialResolution);
+              const completed = completeChatOperation(chatJid, {
+                owner: durableOperationOwner(operation),
+                outcome: cancellation
+                  ? "cancelled"
+                  : canContinue
+                    ? "interrupted"
+                    : initialResolution.action === "complete" || initialResolution.action === "stop"
+                      ? "succeeded"
+                      : initialResolution.action === "suppress" ? "skipped" : "failed",
+                cause: cancellation
+                  ? cancellation.cause
+                  : canContinue
+                    ? "goal_deadline_checkpoint"
+                    : initialResolution.action === "complete" || initialResolution.action === "stop"
+                      ? `goal_deadline_goal_${initialResolution.action}`
+                      : "goal_deadline_checkpoint_not_continued",
+                provenance,
+                createdAt,
+                ...(initialResolution.action === "suppress" || cancellation ? {} : { artifact: { message: {
+                  id: artifactId,
+                  chat_jid: chatJid,
+                  sender: "web-agent",
+                  sender_name: getIdentityConfig().assistantName,
+                  content: visibleText,
+                  timestamp: createdAt,
+                  is_from_me: false,
+                  is_bot_message: true,
+                  is_terminal_agent_reply: true,
+                  content_blocks: [marker, {
+                    type: "goal_deadline_checkpoint",
+                    checkpointId: evidence.checkpointId,
+                    oldTurnId: evidence.oldTurnId,
+                    deadlineAt: evidence.deadlineAt,
+                    triggeredAt: evidence.triggeredAt,
+                    settledAt: evidence.settledAt,
+                    settlement: evidence.settlement,
+                    sourceSeq: operation.sourceSeq,
+                    operationId: operation.operationId,
+                    operationGeneration: operation.generation,
+                    goalId: lease.goalId,
+                  }],
+                } } }),
+                ...(canContinue ? { successor: {
+                  sourceKind: "goal_continuation" as const,
+                  rootSourceSeq,
+                  parentSourceSeq: source.sourceSeq,
+                  parentGeneration,
+                  generation: parentGeneration + 1,
+                  goalId: lease.goalId,
+                  checkpointId: evidence.checkpointId,
+                  oldTurnId: evidence.oldTurnId,
+                  carriedIntentSourceSeqs,
+                } } : {}),
+                intentDispositions: intents.map((intent, index) => {
+                  const wasApplied = appliedCount >= 0 && index < appliedCount;
+                  return {
+                    sourceSeq: intent.sourceSeq,
+                    outcome: wasApplied
+                      ? "succeeded" as const
+                      : canContinue
+                        ? "interrupted" as const
+                        : cancellation
+                          ? "cancelled" as const
+                          : initialResolution.action === "complete" || initialResolution.action === "stop" || initialResolution.action === "suppress"
+                            ? "skipped" as const
+                            : "failed" as const,
+                    cause: wasApplied
+                      ? "steer_applied"
+                      : canContinue
+                        ? "goal_deadline_steer_carried"
+                        : cancellation
+                          ? cancellation.cause
+                          : initialResolution.action === "complete" || initialResolution.action === "stop"
+                            ? `goal_deadline_goal_${initialResolution.action}`
+                            : "goal_deadline_checkpoint_not_continued",
+                    provenance,
+                  };
+                }),
+              }, {
+                beforeWrite: () => {
+                  if (JSON.stringify(goalDeadlineProvider.revalidate(lease)) !== resolutionSignature) {
+                    throw new Error("Goal deadline checkpoint state changed before commit");
+                  }
+                },
+                afterWrite: (boundary) => {
+                  if (boundary === "release" && canContinue) {
+                    goalDeadlineProvider.markScheduled(lease, { generation: parentGeneration + 1 });
+                  }
+                },
+              });
+              terminalOutputPersistedInPromptLane = completed.status === "completed" || completed.status === "repeated";
+              durableOperationCompleted = terminalOutputPersistedInPromptLane;
+              if (!terminalOutputPersistedInPromptLane) {
+                const latest = getChatOperation(chatJid);
+                if (latest?.operationId === lease.operationId && !latest.cancellation) {
+                  blockFailedRun({
+                    prevTs: prevCursor,
+                    failedTs: lastMessage.timestamp,
+                    messageId: lastMessage.id,
+                    threadRootId: resolvedThreadRootId ?? null,
+                    createdAt: new Date().toISOString(),
+                  });
+                }
+              }
+              if (terminalOutputPersistedInPromptLane && initialResolution.action !== "suppress") {
+                const rowId = getMessageRowIdById(chatJid, artifactId);
+                const interaction = rowId ? getMessageByRowId(chatJid, rowId) : null;
+                if (interaction) channel.broadcastEvent("new_post", interaction);
+              }
+              return terminalOutputPersistedInPromptLane;
+            } catch (error) {
+              log.error("Goal deadline checkpoint commit failed", {
+                operation: "process_chat.goal_deadline_checkpoint_failed",
+                chatJid,
+                checkpointId: evidence.checkpointId,
+                err: error,
+              });
+              const latest = getChatOperation(chatJid);
+              if (latest?.operationId === lease.operationId && !latest.cancellation) {
+                blockFailedRun({
+                  prevTs: prevCursor,
+                  failedTs: lastMessage.timestamp,
+                  messageId: lastMessage.id,
+                  threadRootId: resolvedThreadRootId ?? null,
+                  createdAt: new Date().toISOString(),
+                });
+              }
+              return false;
+            } finally {
+              goalDeadlineProvider.release(lease);
+            }
+          },
+        }
+      : {}),
+    onProtectedRecoveryHandoff: (handoffOutput) => {
+      terminalOutputHandledInPromptLane = true;
+      streamState.lastRecoveryMeta = handoffOutput.recovery || null;
+      clearCommittedDraft();
+      if (!durableOperation || durableProtectedContinuation) return false;
+      try {
+        const marker = buildTurnOutcomeMarker({
+          kind: "recovery",
+          label: "recovery",
+          title: "Recovery continuation scheduled",
+          detail: "The unfinished request will continue in one durable ordinary turn with execution tools restored.",
+          severity: "info",
+          attemptsUsed: handoffOutput.recovery?.attemptsUsed,
+          classifier: handoffOutput.recovery?.lastClassifier ?? null,
+        });
+        terminalOutputPersistedInPromptLane = Boolean(persistTerminalOutcome(
+          "Recovery continuation scheduled.",
+          marker,
+          {
+            outcome: "interrupted",
+            cause: "protected_recovery_continuation_registered",
+            provenance: "web_process_chat_protected_handoff",
+            protectedSuccessorRootSourceSeq: durableOperation.sourceSeq,
+          },
+        ));
+      } catch (error) {
+        terminalOutputPersistedInPromptLane = false;
+        log.error("Protected recovery handoff callback failed while prompt lane was held", {
+          operation: "process_chat.protected_handoff_callback_failed",
+          chatJid,
+          err: error,
+        });
+      }
+      if (!terminalOutputPersistedInPromptLane) {
+        blockFailedRun({
+          prevTs: prevCursor,
+          failedTs: lastMessage.timestamp,
+          messageId: lastMessage.id,
+          threadRootId: resolvedThreadRootId ?? null,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      return terminalOutputPersistedInPromptLane;
+    },
     onTurnComplete: (turn: { text: string; attachments: unknown[]; usage?: unknown; followedByToolUse?: boolean }) => {
+      const currentOperation = durableOperation ? getChatOperation(chatJid) : null;
+      if (currentOperation && currentOperation.operationId === durableOperation?.operationId && currentOperation.cancellation) {
+        clearCommittedDraft();
+        return;
+      }
       // Turn boundary: the first turn (index 0) is the original prompt's
       // response — skip placeholder consumption so it doesn't steal a
       // placeholder that belongs to a queued follow-up.
@@ -1659,6 +2714,7 @@ export async function processChat(
           skipPlaceholder: isFirstTurn,
           timingBlock: streamRuntime.buildAgentTimingBlock(turn.usage),
           followedByToolUse: turn.followedByToolUse,
+          operationOwner: durableOperation ? durableOperationOwner(durableOperation) : undefined,
           clearCommittedDraft,
         });
         if (!stored) {
@@ -1672,12 +2728,39 @@ export async function processChat(
           });
         } else {
           persistedIntermediateOutput = true;
+          lastPersistedIntermediateRowId = stored;
         }
       }
     },
   });
 
   streamState.lastRecoveryMeta = output.recovery || null;
+
+  if (goalDeadlineSettlementUnverified) {
+    // Keep the exact owner occupied when cancellation raced a failed Goal abort:
+    // terminal cancellation is not safe until prompt and tool settlement is proven.
+    endTrackedPhase(chatJid);
+    return;
+  }
+
+  if (durableOperation) {
+    const currentOperation = getChatOperation(chatJid);
+    if (currentOperation && currentOperation.operationId === durableOperation.operationId && currentOperation.cancellation) {
+      if (completeCancelledDurableOperation(chatJid, currentOperation, "session_control_abort")) {
+        durableOperationCompleted = true;
+        clearCommittedDraft();
+        endTrackedPhase(chatJid);
+        channel.resumeChat(chatJid);
+      }
+      return;
+    }
+    const disposition = getChatOperationDisposition(durableOperation.sourceSeq);
+    if (disposition?.operationId === durableOperation.operationId && disposition.outcome === "cancelled") {
+      clearCommittedDraft();
+      endTrackedPhase(chatJid);
+      return;
+    }
+  }
 
   // A prior process may have persisted protected handoff intent before
   // crashing. Successful replay removes that source-tagged intent in the same
@@ -1687,36 +2770,13 @@ export async function processChat(
   const removeStaleProtectedContinuation = !output.requiresToolEnabledContinuation;
   shouldRemoveStaleProtectedContinuation = removeStaleProtectedContinuation;
 
-  if (output.status === "tool_complete") {
-    // Provider stopped cleanly after tool use with no closing text reply.
-    // This is not an error — emit a muted "done" pill and finalise normally.
-    // If there is a draft buffer (partial streamed text), surface it so the user
-    // sees the work that was done even though the model didn't emit a final reply.
-    const toolCompleteDraft = channel.getBuffer(turnId, "draft");
-    const toolCompleteDraftText = typeof toolCompleteDraft?.text === "string" ? toolCompleteDraft.text.trim() : "";
-    const marker = buildTurnOutcomeMarker({
-      kind: "tool_complete",
-      label: "done",
-      title: "Completed via tools",
-      detail: toolCompleteDraftText
-        ? "Turn finished after tool use — showing recovered draft."
-        : "Turn finished after tool use — no closing reply was emitted.",
-      severity: "info",
-      draftRecovered: Boolean(toolCompleteDraftText),
-    });
-    const persisted = toolCompleteDraftText
-      ? persistTerminalOutcome(toolCompleteDraftText, marker, { usage: output.usage })
-      : persistVisibleFailureOutcome(marker);
-    if (persisted) {
+  if (terminalOutputHandledInPromptLane || output.status !== "error") {
+    if (!terminalOutputHandledInPromptLane) {
+      terminalOutputPersistedInPromptLane = persistSuccessfulOutputBeforeMaintenance(output);
+    }
+    if (terminalOutputPersistedInPromptLane) {
       await finalizeSuccessfulRun();
-    } else {
-      rollbackChatRunWithError(chatJid, {
-        prevTs: prevCursor,
-        failedTs: lastMessage.timestamp,
-        messageId: lastMessage.id,
-        threadRootId: resolvedThreadRootId ?? null,
-        createdAt: new Date().toISOString(),
-      });
+      if (output.status === "success") endTrackedPhase(chatJid);
     }
     return;
   }
@@ -1726,11 +2786,27 @@ export async function processChat(
     // Normal runtime outputs already carry this enum from attempt finalization.
     output.failureCategory ??= classifyOpaqueAgentFailure(output.error);
     if (output.toolBudgetExceeded) output.failureCategory = "tool_budget";
+    if (output.failureCategory === "compaction_in_progress") {
+      // This processor does not own the SDK's active physical compaction.
+      // Preserve that compaction marker and leave the message pending; the
+      // owning preflight completion queues the one authoritative resume.
+      deferDurableRetry(() => rollbackInflightRunForCompactionConflict(chatJid, prevCursor, {
+        messageId: lastMessage.id,
+        startedAt: runStartedAt,
+      }));
+      log.info("Deferred prompt while another physical compaction is active", {
+        operation: "process_chat.compaction_in_progress",
+        chatJid,
+        messageId: lastMessage.id,
+      });
+      endTrackedPhase(chatJid);
+      return;
+    }
+
     if (output.failureCategory === "already_processing") {
-      // A concurrent run is already handling this chat. Roll back the cursor
-      // we advanced so this message stays pending, then throw so the queue
-      // retries after backoff.
-      rollbackInflightRun(chatJid, prevCursor);
+      // A concurrent run is already handling this chat. Preserve durable
+      // ownership in waiting so the queue retry resumes the same operation.
+      deferDurableRetry(() => rollbackInflightRun(chatJid, prevCursor));
       trackedEmitter.status(buildRetryStatusPayload({
         threadId,
         agentId,
@@ -1742,8 +2818,8 @@ export async function processChat(
 
     if (output.failureCategory === "provider_unavailable") {
       // Extension/provider registration races can happen right after restart.
-      // Keep the message pending and let the queue retry automatically.
-      rollbackInflightRun(chatJid, prevCursor);
+      // Keep the same durable operation pending for the queue retry.
+      deferDurableRetry(() => rollbackInflightRun(chatJid, prevCursor));
       trackedEmitter.status(buildRetryStatusPayload({
         threadId,
         agentId,
@@ -1768,6 +2844,9 @@ export async function processChat(
       abortCause: output.abortCause,
       abortOperation: output.abortOperation,
     };
+    const recoverySuppressedReason = output.recovery?.lastClassifier === "recovery_suppressed"
+      ? output.recovery.diagnostics.slice().reverse().find((entry) => entry.classifier === "recovery_suppressed")?.reason || null
+      : null;
     const resolveContinuationThreadId = (): number | null => resolvedThreadRootId
       ?? getMessageRowIdById(chatJid, lastMessage.id ?? "");
     const queueToolBudgetContinuation = (): void => {
@@ -1818,113 +2897,44 @@ export async function processChat(
         });
       }
     };
-    const queueProtectedRecoveryContinuation = (): { required: boolean; rowId: number | null; failed: boolean; created: boolean } => {
-      if (!output.requiresToolEnabledContinuation) return { required: false, rowId: null, failed: false, created: false };
-      // The generated ordinary continuation is the one bounded handoff. If it
-      // also fails, persist that terminal result instead of creating a chain.
-      if (protectedRecoveryPrompt) {
-        return { required: false, rowId: null, failed: false, created: false };
-      }
-      const continuationThreadId = resolveContinuationThreadId();
-      if (!continuationThreadId) {
-        log.warn("Could not resolve thread lineage for protected-recovery continuation", {
-          operation: "process_chat.protected_recovery_auto_continue_missing_lineage",
-          chatJid,
-          messageId: lastMessage.id ?? null,
-        });
-        return { required: true, rowId: null, failed: true, created: false };
-      }
-      const sourceMessageId = String(lastMessage.id || "").trim();
-      const sourceRowId = getMessageRowIdById(chatJid, sourceMessageId) ?? continuationThreadId;
-      const existing = channel.getQueuedFollowupItems(chatJid).find((item) => (
-        item.source === "auto-protected-recovery-continuation"
-        && item.queuedBy?.sourceMessageId === sourceMessageId
-      ));
-      if (existing) return { required: true, rowId: existing.rowId, failed: false, created: false };
-      try {
-        const queuedAt = new Date().toISOString();
-        const controlIntent = buildProtectedRecoveryControlIntentBlock({
-          sourceMessageId,
-          sourceRowId,
-          threadId: continuationThreadId,
-        });
-        const queuedRowId = channel.enqueueQueuedFollowupItem(
-          chatJid,
-          0,
-          PROTECTED_RECOVERY_CONTROL_LABEL,
-          continuationThreadId,
-          queuedAt,
-          {
-            contentBlocks: [controlIntent],
-            source: "auto-protected-recovery-continuation",
-            queuedBy: { source: "runtime", sourceMessageId },
-          },
-        );
-        channel.broadcastEvent("agent_followup_queued", {
-          chat_jid: chatJid,
-          thread_id: continuationThreadId,
-          row_id: queuedRowId,
-          content: PROTECTED_RECOVERY_CONTROL_LABEL,
-          content_blocks: [controlIntent],
-          timestamp: queuedAt,
-          source: "auto-protected-recovery-continuation",
-        });
-        log.info("Queued one ordinary continuation after protected recovery", {
-          operation: "process_chat.protected_recovery_auto_continue",
-          chatJid,
-          sourceMessageId,
-          sourceRowId,
-          threadId: continuationThreadId,
-          queuedRowId,
-        });
-        return { required: true, rowId: queuedRowId, failed: false, created: true };
-      } catch (error) {
-        log.warn("Failed to queue ordinary continuation after protected recovery", {
-          operation: "process_chat.protected_recovery_auto_continue_failed",
-          chatJid,
-          sourceMessageId,
-          sourceRowId,
-          threadId: continuationThreadId,
-          err: error,
-        });
-        return { required: true, rowId: null, failed: true, created: false };
-      }
-    };
-    // Persist the handoff intent before terminal/cursor finalization. A crash
-    // after this point leaves a durable, source-tagged item that replay detects
-    // instead of losing or duplicating the ordinary continuation.
-    const protectedContinuation = queueProtectedRecoveryContinuation();
-    if (protectedContinuation.failed) {
-      rollbackInflightRun(chatJid, prevCursor);
-      trackedEmitter.status(buildRetryStatusPayload({
-        threadId,
-        agentId,
-        turnId,
-        title: "Could not persist tool-enabled continuation — retrying",
-        detail: "The protected recovery handoff was not committed; the source turn remains pending.",
-      }));
-      throw new Error("Protected recovery handoff persistence failed; retry the source turn.");
-    }
-    if (protectedContinuation.required) {
-      // A protected attempt intentionally has no execution tools. Its streamed
-      // draft is not a terminal answer and may falsely claim tools are missing.
-      // Replace that transient prose with a deterministic recovery marker while
-      // the durable typed continuation resumes the work with tools restored.
+    if (output.requiresToolEnabledContinuation) {
+      // A durable child has already spent its external handoff. It may consume
+      // only the one typed post-compaction internal resume owned by AgentPool.
       clearCommittedDraft();
+      const internalResumeExhausted = durableProtectedContinuation
+        && output.protectedRecoveryHandoff?.afterSuccessfulCompaction === true;
       const marker = buildTurnOutcomeMarker({
         kind: "recovery",
         label: "recovery",
-        title: PROTECTED_RECOVERY_CONTROL_LABEL,
-        detail: "Continuing in an ordinary turn with execution tools restored.",
-        severity: "info",
+        title: durableProtectedContinuation
+          ? internalResumeExhausted
+            ? "Post-compaction recovery resume exhausted"
+            : "Protected continuation cannot be handed off again"
+          : "Internal recovery continuation failed",
+        detail: durableProtectedContinuation
+          ? internalResumeExhausted
+            ? "The bounded internal tool-enabled resume did not produce an authoritative terminal result. Retry the request manually."
+            : "The durable continuation already spent its external handoff and no successful compaction authorised an internal resume. Retry the request manually."
+          : "The runtime did not complete its internal tool-restored continuation.",
+        severity: "error",
         attemptsUsed: output.recovery?.attemptsUsed,
         classifier: output.recovery?.lastClassifier ?? null,
       });
-      const persisted = persistVisibleFailureOutcome(marker);
+      const persisted = persistVisibleFailureOutcome(marker, undefined, {
+        outcome: "failed",
+        cause: durableProtectedContinuation
+          ? internalResumeExhausted
+            ? "protected_continuation_internal_resume_exhausted"
+            : "protected_continuation_external_handoff_refused"
+          : "protected_recovery_internal_handoff_invariant",
+        provenance: durableProtectedContinuation
+          ? "web_process_chat_protected_refusal"
+          : "web_process_chat_failure",
+      });
       if (persisted) {
         await finalizeSuccessfulRun();
       } else {
-        rollbackChatRunWithError(chatJid, {
+        blockFailedRun({
           prevTs: prevCursor,
           failedTs: lastMessage.timestamp,
           messageId: lastMessage.id,
@@ -1934,6 +2944,45 @@ export async function processChat(
       }
       return;
     }
+    if (output.recovery?.lastClassifier === "recovery_suppressed") {
+      const detail = recoverySuppressedReason
+        ?? "Automatic recovery was intentionally suppressed because repeated identical failures reached the loop-guard limit.";
+      const marker = buildTurnOutcomeMarker({
+        kind: "recovery",
+        label: "recovery",
+        title: "Automatic recovery suppressed",
+        detail,
+        severity: "warning",
+        attemptsUsed: output.recovery.attemptsUsed,
+        classifier: "recovery_suppressed",
+      });
+      const persisted = persistVisibleFailureOutcome(marker);
+      if (persisted) {
+        await finalizeSuccessfulRun();
+      } else {
+        blockFailedRun({
+          prevTs: prevCursor,
+          failedTs: lastMessage.timestamp,
+          messageId: lastMessage.id,
+          threadRootId: resolvedThreadRootId ?? null,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      trackedEmitter.status({
+        thread_id: threadId,
+        agent_id: agentId,
+        type: "error",
+        state: "recovery_suppressed",
+        classifier: "recovery_suppressed",
+        failure_category: output.failureCategory ?? "unknown",
+        title: "Automatic recovery suppressed",
+        detail,
+        recovery_suppressed_reason: detail,
+        turn_id: turnId,
+      });
+      return;
+    }
+
     const fallbackPublished = output.failureCategory === "timeout" || output.failureCategory === "stalled_work"
       ? publishDraftFallback("timeout", errorText, { markerOptions })
       : rateLimited
@@ -1941,8 +2990,7 @@ export async function processChat(
         : publishDraftFallback("error", errorText, { markerOptions });
 
     if (fallbackPublished) {
-      // Tool-budget reservations remain after terminal persistence. Protected
-      // handoff intent was already persisted above for crash safety.
+      // Tool-budget reservations remain after terminal persistence.
       queueToolBudgetContinuation();
       await finalizeSuccessfulRun();
       return;
@@ -1959,11 +3007,7 @@ export async function processChat(
       queueToolBudgetContinuation();
       await finalizeSuccessfulRun();
     } else {
-      // Retain the durable handoff intent on terminal persistence failure.
-      // rollbackChatRunWithError makes the source retryable; replay dedupes by
-      // sourceMessageId and normal successful terminal persistence removes the
-      // stale intent atomically with the terminal row insert.
-      rollbackChatRunWithError(chatJid, {
+      blockFailedRun({
         prevTs: prevCursor,
         failedTs: lastMessage.timestamp,
         messageId: lastMessage.id,
@@ -1985,232 +3029,4 @@ export async function processChat(
     });
     return;
   }
-
-  // Store the final turn's output. The same first-turn placeholder rule used
-  // during onTurnComplete() also applies here: the original response must not
-  // consume a queued follow-up placeholder, but later turns are allowed to.
-  //
-  // Exactly-once rule: never clear inflight state unless a terminal reply was
-  // actually persisted (either the final output itself or a draft fallback).
-  const finalAttachments = output.attachments ?? [];
-  const hasOutput = !!(output.result || finalAttachments.length > 0);
-  const finalDraft = channel.getBuffer(turnId, "draft");
-  const hasDraftFallback = typeof finalDraft?.text === "string" && finalDraft.text.trim().length > 0;
-  const finalized = hasOutput
-    ? storeAgentTurn(channel, emitter, {
-        chatJid,
-        text: output.result || "",
-        attachments: finalAttachments as AttachmentInfo[],
-        channelName,
-        threadId: resolvedThreadRootId,
-        skipPlaceholder: shouldRemoveStaleProtectedContinuation || turnCount === 0,
-        isTerminalAgentReply: true,
-        removeProtectedContinuationForSourceMessageId: shouldRemoveStaleProtectedContinuation
-          ? String(lastMessage.id || "").trim() || null
-          : null,
-        extraContentBlocks: [
-          streamRuntime.buildAgentTimingBlock(output.usage),
-          ...(buildRecoveryMarkerBlocks(output.recovery) ?? []),
-          ...streamRuntime.buildThinkingRefBlocks(),
-        ],
-        onMessageStored: streamRuntime.persistThinkingForRow,
-      })
-    : hasDraftFallback
-      ? publishDraftFallback("empty-final")
-      : persistedIntermediateOutput
-        ? true
-        : publishDraftFallback("empty-final");
-
-  if (!finalized && hasOutput) {
-    // The agent produced output but terminal persistence failed.
-    // Hold the user turn for an explicit retry/skip decision.
-    const errorText = "Agent completed but terminal response could not be persisted.";
-    rollbackChatRunWithError(chatJid, {
-      prevTs: prevCursor,
-      failedTs: lastMessage.timestamp,
-      messageId: lastMessage.id,
-      threadRootId: resolvedThreadRootId ?? null,
-      createdAt: new Date().toISOString(),
-    });
-    trackedEmitter.status({
-      thread_id: threadId,
-      agent_id: agentId,
-      type: "error",
-      title: errorText,
-      turn_id: turnId,
-    });
-    return;
-  }
-
-  if (!finalized && !hasOutput) {
-    if (persistedIntermediateOutput) {
-      // A prior turn in the same run was already persisted (e.g. auto-
-      // compaction produced a trailing empty turn). Treat this as success and
-      // do not emit the no-response warning.
-      await finalizeSuccessfulRun();
-      return;
-    }
-
-    if (hadIntermediateOutput && intermediatePersistFailed) {
-      const errorText = "Agent produced intermediate output but it could not be persisted.";
-      rollbackChatRunWithError(chatJid, {
-        prevTs: prevCursor,
-        failedTs: lastMessage.timestamp,
-        messageId: lastMessage.id,
-        threadRootId: resolvedThreadRootId ?? null,
-        createdAt: new Date().toISOString(),
-      });
-      trackedEmitter.status({
-        thread_id: threadId,
-        agent_id: agentId,
-        type: "error",
-        title: errorText,
-        turn_id: turnId,
-      });
-      return;
-    }
-
-    // Check if a draft buffer existed — if so, the agent DID produce content
-    // but persistence failed, which is a real error worth recording.
-    const draft = channel.getBuffer(turnId, "draft");
-    const hadDraft = !!(typeof draft?.text === "string" && draft.text.trim());
-    if (hadDraft) {
-      const errorText = "Agent completed but draft response could not be persisted.";
-      rollbackChatRunWithError(chatJid, {
-        prevTs: prevCursor,
-        failedTs: lastMessage.timestamp,
-        messageId: lastMessage.id,
-        threadRootId: resolvedThreadRootId ?? null,
-        createdAt: new Date().toISOString(),
-      });
-      trackedEmitter.status({
-        thread_id: threadId,
-        agent_id: agentId,
-        type: "error",
-        title: errorText,
-        turn_id: turnId,
-      });
-      return;
-    }
-
-    const originalContent = currentMessage.content || "";
-    const preview = originalContent.length > 120
-      ? originalContent.slice(0, 120) + "…"
-      : originalContent;
-    const recoveryIntent = streamRuntime.getActiveRecoveryIntent();
-    const recoveryLooksStalled = Boolean(streamState.lastRecoveryMeta?.exhausted)
-      || streamState.lastRecoveryOutcome === "exhausted"
-      || streamState.sawCompactionEvent
-      || streamState.sawRecoveryEvent
-      || recoveryIntent !== null
-      || !!streamState.lastCompactionErrorMessage;
-
-    if (recoveryLooksStalled) {
-      const title = streamState.lastRecoveryMeta?.exhausted || streamState.lastRecoveryOutcome === "exhausted"
-        ? "Automatic recovery exhausted"
-        : streamState.lastCompactionErrorMessage
-          ? "Context compaction failed"
-          : recoveryIntent === "compaction"
-            ? "Context compaction did not complete"
-            : "Context recovery did not complete";
-      const detail = streamState.lastCompactionErrorMessage
-        ? streamState.lastCompactionErrorMessage
-        : streamState.lastRecoveryMeta?.lastClassifier
-          ? `Last recovery classifier: ${streamState.lastRecoveryMeta.lastClassifier}.`
-          : "The turn ended without a persisted reply while compaction or automatic recovery was in flight.";
-
-      log.warn("Agent completed without output after compaction/recovery activity", {
-        operation: "process_chat.no_output_recovery_stalled",
-        chatJid,
-        title,
-        sawCompactionEvent: streamState.sawCompactionEvent,
-        sawRecoveryEvent: streamState.sawRecoveryEvent,
-        recoveryIntent,
-        lastCompactionErrorMessage: streamState.lastCompactionErrorMessage,
-        recovery: streamState.lastRecoveryMeta,
-      });
-
-      const marker = buildTurnOutcomeMarker({
-        kind: streamState.lastCompactionErrorMessage ? "context" : "recovery",
-        label: streamState.lastCompactionErrorMessage ? "context" : "recovery",
-        title,
-        detail,
-        severity: "warning",
-        attemptsUsed: streamState.lastRecoveryMeta?.attemptsUsed,
-        classifier: streamState.lastRecoveryMeta?.lastClassifier ?? null,
-      });
-      const persisted = persistVisibleFailureOutcome(marker);
-      if (persisted) {
-        await finalizeSuccessfulRun();
-      } else {
-        rollbackChatRunWithError(chatJid, {
-          prevTs: prevCursor,
-          failedTs: lastMessage.timestamp,
-          messageId: lastMessage.id,
-          threadRootId: resolvedThreadRootId ?? null,
-          createdAt: new Date().toISOString(),
-        });
-      }
-
-      trackedEmitter.status({
-        thread_id: threadId,
-        agent_id: agentId,
-        type: "error",
-        title,
-        detail,
-        turn_id: turnId,
-      });
-      return;
-    }
-
-    // Missing terminal output is a real failure. Consume the user turn with a
-    // compact bubble instead of replaying it through hidden failed-run state.
-    const title = "Agent produced no response";
-    const detail =
-      "The model returned an empty reply before finalization.";
-
-    log.warn("Agent completed without output; marking run as failed", {
-      operation: "process_chat.no_output_blank_failed",
-      chatJid,
-      hadIntermediateOutput,
-      persistedIntermediateOutput,
-      hadDraft,
-      recovery: streamState.lastRecoveryMeta,
-    });
-
-    const marker = buildTurnOutcomeMarker({
-      kind: "blank_final",
-      label: "no reply",
-      title,
-      detail: preview ? `${detail} Prompt: ${preview}` : detail,
-      severity: "warning",
-      attemptsUsed: streamState.lastRecoveryMeta?.attemptsUsed,
-      classifier: streamState.lastRecoveryMeta?.lastClassifier ?? null,
-    });
-    const persisted = persistVisibleFailureOutcome(marker);
-    if (persisted) {
-      await finalizeSuccessfulRun();
-    } else {
-      rollbackChatRunWithError(chatJid, {
-        prevTs: prevCursor,
-        failedTs: lastMessage.timestamp,
-        messageId: lastMessage.id,
-        threadRootId: resolvedThreadRootId ?? null,
-        createdAt: new Date().toISOString(),
-      });
-    }
-
-    trackedEmitter.status({
-      thread_id: threadId,
-      agent_id: agentId,
-      type: "error",
-      title,
-      detail,
-      turn_id: turnId,
-    });
-    return;
-  }
-
-  await finalizeSuccessfulRun();
-  endTrackedPhase(chatJid);
 }

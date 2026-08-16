@@ -207,11 +207,17 @@ export function installWebChannelPrototype(
       value: withRuntimePublicSurface((service, chatJid: string, item: QueuedFollowupItem): boolean =>
         service.replaceQueuedFollowupItem(chatJid, item)),
     },
-    consumeQueuedFollowupPlaceholder: {
+    peekQueuedFollowupPlaceholder: {
       configurable: true,
       writable: true,
       value: withRuntimePublicSurface((service, chatJid: string): number | null =>
-        service.consumeQueuedFollowupPlaceholder(chatJid)),
+        service.peekQueuedFollowupPlaceholder(chatJid)),
+    },
+    consumeQueuedFollowupPlaceholder: {
+      configurable: true,
+      writable: true,
+      value: withRuntimePublicSurface((service, chatJid: string, expectedRowId?: number): number | null =>
+        service.consumeQueuedFollowupPlaceholder(chatJid, expectedRowId)),
     },
     getQueuedFollowupCount: {
       configurable: true,
@@ -287,6 +293,8 @@ export function installWebChannelPrototype(
         contentBlocks: Array<Record<string, unknown>> | undefined,
         threadId?: number,
         isTerminalAgentReply?: boolean,
+        beforeBroadcast?: (interaction: InteractionRow) => boolean,
+        deferBroadcast?: boolean,
       ): InteractionRow | null =>
         service.replaceQueuedFollowupPlaceholder(
           chatJid,
@@ -296,7 +304,16 @@ export function installWebChannelPrototype(
           contentBlocks,
           threadId,
           isTerminalAgentReply,
+          beforeBroadcast,
+          deferBroadcast,
         )),
+    },
+    broadcastQueuedFollowupPlaceholderUpdate: {
+      configurable: true,
+      writable: true,
+      value: withRuntimePublicSurface((service, interaction: InteractionRow): void => {
+        service.broadcastQueuedFollowupPlaceholderUpdate(interaction);
+      }),
     },
     getThreadRootId: {
       configurable: true,
@@ -701,8 +718,12 @@ export function installWebChannelPrototype(
     handleAgentMessage: {
       configurable: true,
       writable: true,
-      value: withLifecycleSpecialSurface(defaults, (service, req: Request, pathname: string) =>
-        service.handleAgentMessage(req, pathname)),
+      value: withLifecycleSpecialSurface(defaults, (
+        service,
+        req: Request,
+        pathname: string,
+        onAccepted?: Parameters<WebChannelLike["handleAgentMessage"]>[2],
+      ) => service.handleAgentMessage(req, pathname, onAccepted)),
     },
     processChat: {
       configurable: true,

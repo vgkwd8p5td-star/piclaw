@@ -307,6 +307,85 @@ describe("chat preflight lifecycle", () => {
 
     db.endChatRun(chatJid);
   });
+
+  test("keeps the first owner and compare-clears only that ownership tuple", () => {
+    const chatJid = jid("preflight-exclusive-owner");
+    const first = {
+      prevTs: "2024-03-22T00:00:00.000Z",
+      messageId: "msg-first-owner",
+      startedAt: "2024-03-22T00:00:00.001Z",
+    };
+    const second = {
+      prevTs: first.prevTs,
+      messageId: "msg-second-owner",
+      startedAt: "2024-03-22T00:00:00.002Z",
+    };
+
+    expect(db.beginChatPreflight(chatJid, first)).toBe(true);
+    expect(db.beginChatPreflight(chatJid, second)).toBe(false);
+    expect(db.getChatPreflight(chatJid)).toEqual({ chatJid, ...first });
+    expect(db.clearChatPreflight(chatJid, second)).toBe(false);
+    expect(db.getChatPreflight(chatJid)).toEqual({ chatJid, ...first });
+    expect(db.clearChatPreflight(chatJid, first)).toBe(true);
+    expect(db.getChatPreflight(chatJid)).toBeNull();
+  });
+
+  test("blocks only the processor that still owns legacy preflight", () => {
+    const chatJid = jid("preflight-compare-block");
+    const first = {
+      prevTs: "2024-03-22T00:00:00.000Z",
+      messageId: "msg-block-first",
+      startedAt: "2024-03-22T00:00:00.001Z",
+    };
+    const replacement = {
+      prevTs: first.prevTs,
+      messageId: "msg-block-replacement",
+      startedAt: "2024-03-22T00:00:00.002Z",
+    };
+    const failed = {
+      prevTs: first.prevTs,
+      failedTs: "2024-03-22T00:01:00.000Z",
+      messageId: first.messageId,
+      threadRootId: 42,
+      createdAt: "2024-03-22T00:01:01.000Z",
+    };
+
+    expect(db.beginChatPreflight(chatJid, first)).toBe(true);
+    expect(db.clearChatPreflight(chatJid, first)).toBe(true);
+    expect(db.beginChatPreflight(chatJid, replacement)).toBe(true);
+    expect(db.blockChatPreflightOwned(chatJid, first, failed)).toBe(false);
+    expect(db.getChatPreflight(chatJid)).toEqual({ chatJid, ...replacement });
+    expect(db.getFailedRun(chatJid)).toBeUndefined();
+
+    expect(db.blockChatPreflightOwned(chatJid, replacement, {
+      ...failed,
+      messageId: replacement.messageId,
+    })).toBe(true);
+    expect(db.getChatPreflight(chatJid)).toBeNull();
+    expect(db.getFailedRun(chatJid)).toMatchObject({ messageId: replacement.messageId, prevTs: replacement.prevTs });
+  });
+
+  test("promotes only the processor that still owns preflight", () => {
+    const chatJid = jid("preflight-compare-promote");
+    const owner = {
+      prevTs: "2024-03-23T00:00:00.000Z",
+      messageId: "msg-promote-owner",
+      startedAt: "2024-03-23T00:00:00.001Z",
+    };
+    db.setChatCursor(chatJid, owner.prevTs);
+    expect(db.beginChatPreflight(chatJid, owner)).toBe(true);
+
+    expect(db.promoteChatPreflightToInflight(chatJid, "2024-03-23T00:01:00.000Z", {
+      ...owner,
+      startedAt: "2024-03-23T00:00:00.999Z",
+    })).toBe(false);
+    expect(db.getChatCursor(chatJid)).toBe(owner.prevTs);
+    expect(db.getChatPreflight(chatJid)).toEqual({ chatJid, ...owner });
+
+    expect(db.promoteChatPreflightToInflight(chatJid, "2024-03-23T00:01:00.000Z", owner)).toBe(true);
+    expect(db.getChatCursor(chatJid)).toBe("2024-03-23T00:01:00.000Z");
+    db.endChatRun(chatJid);
+  });
 });
 
 // ---------------------------------------------------------------------------

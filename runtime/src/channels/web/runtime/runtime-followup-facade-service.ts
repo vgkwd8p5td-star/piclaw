@@ -16,7 +16,7 @@ import type { WebChannelRuntimeStateService } from "./runtime-state-service.js";
 
 type RuntimeFollowupMessageWriteService = Pick<
   WebMessageWriteService,
-  "sendMessage" | "postDashboardWidget" | "queueFollowupPlaceholder" | "replaceQueuedFollowupPlaceholder"
+  "sendMessage" | "postDashboardWidget" | "queueFollowupPlaceholder" | "replaceQueuedFollowupPlaceholder" | "broadcastQueuedFollowupPlaceholderUpdate"
 >;
 
 type RuntimeFollowupQueuedLifecycle = Pick<
@@ -26,6 +26,7 @@ type RuntimeFollowupQueuedLifecycle = Pick<
   | "consumeQueuedFollowupItem"
   | "prependQueuedFollowupItem"
   | "replaceQueuedFollowupItem"
+  | "peekQueuedFollowupPlaceholder"
   | "consumeQueuedFollowupPlaceholder"
   | "getQueuedFollowupCount"
   | "getQueuedFollowupItems"
@@ -119,8 +120,12 @@ export class WebChannelRuntimeFollowupFacadeService {
     return this.deps.getQueuedFollowupLifecycle().replaceQueuedFollowupItem(chatJid, item);
   }
 
-  consumeQueuedFollowupPlaceholder(chatJid: string): number | null {
-    return this.deps.getQueuedFollowupLifecycle().consumeQueuedFollowupPlaceholder(chatJid);
+  peekQueuedFollowupPlaceholder(chatJid: string): number | null {
+    return this.deps.getQueuedFollowupLifecycle().peekQueuedFollowupPlaceholder(chatJid);
+  }
+
+  consumeQueuedFollowupPlaceholder(chatJid: string, expectedRowId?: number): number | null {
+    return this.deps.getQueuedFollowupLifecycle().consumeQueuedFollowupPlaceholder(chatJid, expectedRowId);
   }
 
   getQueuedFollowupCount(chatJid: string): number {
@@ -167,6 +172,8 @@ export class WebChannelRuntimeFollowupFacadeService {
     contentBlocks: Array<Record<string, unknown>> | undefined,
     threadId?: number,
     isTerminalAgentReply?: boolean,
+    beforeBroadcast?: (interaction: InteractionRow) => boolean,
+    deferBroadcast?: boolean,
   ): InteractionRow | null {
     return this.deps.getMessageWriteService().replaceQueuedFollowupPlaceholder(
       chatJid,
@@ -176,7 +183,13 @@ export class WebChannelRuntimeFollowupFacadeService {
       contentBlocks,
       threadId,
       isTerminalAgentReply,
+      beforeBroadcast,
+      deferBroadcast,
     );
+  }
+
+  broadcastQueuedFollowupPlaceholderUpdate(interaction: InteractionRow): void {
+    this.deps.getMessageWriteService().broadcastQueuedFollowupPlaceholderUpdate(interaction);
   }
 
   getThreadRootId(chatJid: string, messageId: string): number | null {

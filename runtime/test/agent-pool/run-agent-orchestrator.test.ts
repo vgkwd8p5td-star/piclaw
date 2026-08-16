@@ -17,7 +17,12 @@ import {
   runAgentPrompt,
 } from "../../src/agent-pool/run-agent-orchestrator.js";
 import { getAgentAbortCause, recordAgentAbortCause, resetAgentAbortProvenanceForTests } from "../../src/agent-pool/abort-provenance.js";
-import { getRecoveryFinalizationReserveMs } from "../../src/agent-pool/run-agent-recovery-phase.js";
+import {
+  getRecoveryFinalizationReserveMs,
+  resetRecoveryLoopGuardForTests,
+  shouldSuppressRecoveryLoop,
+} from "../../src/agent-pool/run-agent-recovery-phase.js";
+import { runWithProtectedRecoveryHandoff } from "../../src/agent-pool/protected-recovery-handoff.js";
 import { RECOVERY_CONTINUATION_PROMPT } from "../../src/agent-pool/context-pressure-retry.js";
 import { getSshConfig, initDatabase, setChatAutoCompactionWindow, upsertSshConfig } from "../../src/db.js";
 import {
@@ -38,6 +43,7 @@ import {
   setSshConnectionResolverForTests,
   unregisterLiveChatSshSession,
 } from "../../src/extensions/ssh-core.js";
+import { getChatTurnId } from "../../src/core/chat-context.js";
 import { setEnv } from "../helpers.js";
 
 function createRuntime(session: any, retrySettings?: { enabled?: boolean; maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number }): AgentSessionRuntime {
@@ -84,6 +90,7 @@ function createTestLogsDir(): string {
 afterEach(() => {
   resetProgressWatchdogForTests();
   resetAgentAbortProvenanceForTests();
+  resetRecoveryLoopGuardForTests();
   setSshConnectionResolverForTests(null);
   while (tempLogsDirs.length > 0) {
     const logsDir = tempLogsDirs.pop();
@@ -1577,7 +1584,7 @@ test("runAgentPrompt clears compaction backoff after a successful compaction", a
   }
 });
 
-test("runAgentPrompt runs idle auto-compaction before returning after a successful turn when enabled", async () => {
+test("runAgentPrompt leaves successful post-turn maintenance to AgentPool", async () => {
   const restoreEnv = setEnv({
     PICLAW_IDLE_AUTO_COMPACTION_DELAY_MS: "5000",
   });
@@ -1639,17 +1646,14 @@ test("runAgentPrompt runs idle auto-compaction before returning after a successf
     });
 
     expect(result.status).toBe("success");
-    expect(session.calls).toEqual(["prompt", "compact"]);
-    expect(events).toEqual([
-      { type: "compaction_start", reason: "idle" },
-      { type: "compaction_end", reason: "idle" },
-    ]);
+    expect(session.calls).toEqual(["prompt"]);
+    expect(events).toEqual([]);
   } finally {
     restoreEnv();
   }
 });
 
-test("runAgentPrompt runs post-turn idle auto-compaction after terminal tool completion when enabled", async () => {
+test("runAgentPrompt leaves tool-complete post-turn maintenance to AgentPool", async () => {
   const restoreEnv = setEnv({
     PICLAW_IDLE_AUTO_COMPACTION_DELAY_MS: "5000",
   });
@@ -1724,17 +1728,14 @@ test("runAgentPrompt runs post-turn idle auto-compaction after terminal tool com
     });
 
     expect(result.status).toBe("tool_complete");
-    expect(session.calls).toEqual(["prompt", "compact"]);
-    expect(events).toEqual([
-      { type: "compaction_start", reason: "idle" },
-      { type: "compaction_end", reason: "idle" },
-    ]);
+    expect(session.calls).toEqual(["prompt"]);
+    expect(events).toEqual([]);
   } finally {
     restoreEnv();
   }
 });
 
-test("runAgentPrompt runs post-turn idle auto-compaction after each successful turn that still exceeds the threshold", async () => {
+test("runAgentPrompt never runs post-turn maintenance directly across repeated turns", async () => {
   const restoreEnv = setEnv({
     PICLAW_IDLE_AUTO_COMPACTION_DELAY_MS: "5000",
   });
@@ -1799,7 +1800,7 @@ test("runAgentPrompt runs post-turn idle auto-compaction after each successful t
     expect(first.status).toBe("success");
     expect(second.status).toBe("success");
     expect(session.promptCalls).toBe(2);
-    expect(session.compactCalls).toBe(2);
+    expect(session.compactCalls).toBe(0);
   } finally {
     restoreEnv();
   }
@@ -2401,6 +2402,141 @@ test("runAgentPrompt recovers a timeout-before-finalization when compaction was 
     expect(session.promptCalls).toBe(2);
     expect(session.compactCalls).toBe(1);
     expect(recoveryStarts).toEqual([{ classifier: "context_pressure", strategy: "compact_then_retry" }]);
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("durable protected child survives cumulative ~200k tool output with one compaction and one internal ordinary resume", async () => {
+  initDatabase();
+  const restoreEnv = setEnv({
+    PICLAW_TURN_AUTO_RECOVERY_ENABLED: "1",
+    PICLAW_TURN_AUTO_RECOVERY_MAX_ATTEMPTS: "1",
+    PICLAW_TURN_AUTO_RECOVERY_TOTAL_BUDGET_MS: "30000",
+    PICLAW_RECOVERY_LOOP_GUARD_ENABLED: "1",
+    PICLAW_RECOVERY_LOOP_GUARD_MAX_FAILURES: "2",
+    PICLAW_RECOVERY_LOOP_GUARD_WINDOW_MS: "600000",
+    PICLAW_COMPACTION_THRESHOLD_PERCENT: "50",
+    PICLAW_COMPACTION_MAX_THRESHOLD_TOKENS: "0",
+  });
+  const chatJid = "web:mid-turn-context-pressure-after-protected-handoff";
+
+  class MidTurnContextPressureSession {
+    private listeners: Array<(event: any) => void> = [];
+    private usageTokens = 45_000;
+    private activeTools = ["read"];
+    sessionManager = {
+      getLeafId: () => "leaf-mid-turn-context-pressure",
+      buildSessionContext: () => ({ messages: [{ role: "user", content: "inspect a large result" }] }),
+    };
+    model = { provider: "test", id: "context-pressure", contextWindow: 100_000 };
+    isStreaming = false;
+    isCompacting = false;
+    isRetrying = false;
+    promptCalls = 0;
+    compactCalls = 0;
+    abortCalls = 0;
+    getContextUsage = () => ({ tokens: this.usageTokens });
+    getActiveToolNames = () => [...this.activeTools];
+    setActiveToolsByName = (names: string[]) => { this.activeTools = [...names]; };
+    subscribe(listener: (event: any) => void) {
+      this.listeners.push(listener);
+      return () => { this.listeners = this.listeners.filter((entry) => entry !== listener); };
+    }
+    async compact() {
+      this.compactCalls += 1;
+      this.usageTokens = 10_000;
+    }
+    async abort() {
+      this.abortCalls += 1;
+    }
+    async prompt() {
+      this.promptCalls += 1;
+      if (this.promptCalls === 1) {
+        for (const listener of this.listeners) {
+          listener({
+            type: "message_end",
+            message: {
+              role: "assistant",
+              content: [{ type: "toolCall", id: "tool-large", name: "read" }],
+              stopReason: "toolUse",
+              usage: { inputTokens: this.usageTokens },
+            },
+          });
+          listener({ type: "tool_execution_start", toolCallId: "tool-large", toolName: "read" });
+          listener({
+            type: "tool_execution_end",
+            toolCallId: "tool-large",
+            toolName: "read",
+            isError: false,
+            result: { content: [{ type: "text", text: "x".repeat(201_247) }] },
+          });
+        }
+        return;
+      }
+      const text = "ordinary continuation completed";
+      for (const listener of this.listeners) {
+        listener({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: text } });
+        listener({ type: "message_end", message: createAssistantMessage(text) });
+      }
+    }
+  }
+
+  try {
+    expect(shouldSuppressRecoveryLoop({
+      chatJid,
+      modelLabel: "test/context-pressure",
+      failureCategory: "context_pressure",
+      classifier: "context_pressure",
+      strategy: "compact_then_retry",
+      recoveryAttemptsUsed: 0,
+      sawCompactionIntent: true,
+      turnId: "turn-previous-protected-handoff",
+    })).toMatchObject({ suppress: false, attemptsInWindow: 1 });
+
+    const session = new MidTurnContextPressureSession();
+    const warnings: Array<Record<string, unknown>> = [];
+    const events: Array<Record<string, unknown>> = [];
+    const turnCoordinator = new AgentTurnCoordinator({
+      takeAttachments: () => [],
+      touchSession: () => {},
+      recordMessageUsage: () => {},
+    });
+    const options = {
+      timeoutMs: 0,
+      skipPrePromptCompaction: true,
+      turnId: "turn-current-mid-turn-context-pressure",
+      protectedRecoveryHandoffMode: "durable_continuation" as const,
+      onEvent: (event: any) => events.push(event),
+    };
+    const result = await runWithProtectedRecoveryHandoff(
+      "inspect",
+      options,
+      (prompt, runOptions) => runAgentPrompt(prompt, chatJid, runOptions, {
+        getOrCreateRuntime: async () => createRuntime(session) as any,
+        turnCoordinator,
+        clearAttachments: () => {},
+        takeAttachments: () => [],
+        logsDir: createTestLogsDir(),
+        setActiveForkBaseLeaf: () => {},
+        clearActiveForkBaseLeaf: () => {},
+        onWarn: (_message, details) => warnings.push(details),
+      }),
+    );
+
+    expect(result).toMatchObject({ status: "success", result: "ordinary continuation completed" });
+    expect(session.promptCalls).toBe(2);
+    expect(session.compactCalls).toBe(1);
+    expect(session.abortCalls).toBe(1);
+    expect(warnings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ operation: "run_agent.mid_turn_context_pressure" }),
+    ]));
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "recovery_start", attempt: 1, classifier: "context_pressure", strategy: "compact_then_retry" }),
+    ]));
+    expect(events).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "recovery_end", classifier: "recovery_suppressed", attemptsUsed: 0 }),
+    ]));
   } finally {
     restoreEnv();
   }
@@ -5106,6 +5242,205 @@ test("runAgentPrompt ignores a queued late-timeout callback after prompt complet
   expect(result.result).toBe("done");
   expect(abortCalls).toBe(0);
 });
+test("runAgentPrompt does not checkpoint after abort throws the prompt while a tool remains active", async () => {
+  const restoreEnv = setEnv({ PICLAW_TURN_AUTO_RECOVERY_ENABLED: "0" });
+  initDatabase();
+  let rejectPrompt!: (error: Error) => void;
+  let evidence: any = null;
+  let clearQueueCalls = 0;
+  class StubSession {
+    private listeners: Array<(event: any) => void> = [];
+    sessionManager = { getLeafId: () => "leaf-goal-active-tool" };
+    getSteeringMessages() { return ["queued steer"]; }
+    getFollowUpMessages() { return []; }
+    clearQueue() { clearQueueCalls += 1; return { steering: ["queued steer"], followUp: [] }; }
+    isStreaming = false;
+    isCompacting = false;
+    isRetrying = false;
+    subscribe(listener: (event: any) => void) { this.listeners.push(listener); return () => {}; }
+    async prompt() {
+      this.isStreaming = true;
+      for (const listener of this.listeners) listener({ type: "tool_execution_start", toolCallId: "tool-1", toolName: "bash" });
+      await new Promise<void>((_resolve, reject) => { rejectPrompt = reject; });
+    }
+    async abort() {
+      this.isStreaming = false;
+      rejectPrompt(new Error("aborted"));
+    }
+  }
+  try {
+    const session = new StubSession();
+    const turnCoordinator = new AgentTurnCoordinator({ takeAttachments: () => [], touchSession: () => {}, recordMessageUsage: () => {} });
+    const result = await runAgentPrompt("checkpoint", "web:goal-active-tool", {
+      timeoutMs: 80,
+      turnId: "turn-active-tool",
+      goalDeadlineCheckpoint: { reserveMs: 50, tryLatch: () => true },
+      onGoalDeadlineCheckpoint: async (value) => { evidence = value; return false; },
+    }, {
+      getOrCreateRuntime: async () => createRuntime(session) as any,
+      turnCoordinator,
+      clearAttachments: () => {}, takeAttachments: () => [], logsDir: createTestLogsDir(),
+      setActiveForkBaseLeaf: () => {}, clearActiveForkBaseLeaf: () => {},
+    });
+    expect(evidence).toMatchObject({ settlement: "abort_failed", oldTurnId: "turn-active-tool" });
+    expect(evidence.abortError).toContain("active tool executions");
+    expect(clearQueueCalls).toBe(0);
+    expect(result.goalDeadlineCheckpoint).toBeUndefined();
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("runAgentPrompt invokes the Goal checkpoint callback only after session idle and tool_execution_end", async () => {
+  const restoreEnv = setEnv({ PICLAW_TURN_AUTO_RECOVERY_ENABLED: "0" });
+  initDatabase();
+  let rejectPrompt!: (error: Error) => void;
+  let evidence: any = null;
+  let toolEndedAt = 0;
+  let callbackAt = 0;
+  let ambientTurnId = "";
+  let clearQueueCalls = 0;
+  class StubSession {
+    private listeners: Array<(event: any) => void> = [];
+    sessionManager = { getLeafId: () => "leaf-goal-settled" };
+    getSteeringMessages() { return ["queued steer"]; }
+    getFollowUpMessages() { return []; }
+    clearQueue() { clearQueueCalls += 1; return { steering: ["queued steer"], followUp: [] }; }
+    isStreaming = false;
+    isCompacting = false;
+    isRetrying = false;
+    subscribe(listener: (event: any) => void) { this.listeners.push(listener); return () => {}; }
+    async prompt() {
+      this.isStreaming = true;
+      const pending = new Promise<void>((_resolve, reject) => { rejectPrompt = reject; });
+      for (const listener of this.listeners) listener({ type: "tool_execution_start", toolCallId: "tool-1", toolName: "bash" });
+      await pending;
+    }
+    async abort() {
+      ambientTurnId = getChatTurnId("");
+      this.isStreaming = false;
+      rejectPrompt(new Error("aborted"));
+      setTimeout(() => {
+        toolEndedAt = Date.now();
+        for (const listener of this.listeners) listener({ type: "tool_execution_end", toolCallId: "tool-1", toolName: "bash", isError: true });
+      }, 10);
+    }
+  }
+  try {
+    const session = new StubSession();
+    const turnCoordinator = new AgentTurnCoordinator({ takeAttachments: () => [], touchSession: () => {}, recordMessageUsage: () => {} });
+    const result = await runAgentPrompt("checkpoint", "web:goal-settled", {
+      timeoutMs: 100,
+      turnId: "turn-settled",
+      goalDeadlineCheckpoint: { reserveMs: 60, tryLatch: () => true },
+      onGoalDeadlineCheckpoint: async (value) => { evidence = value; callbackAt = Date.now(); return true; },
+    }, {
+      getOrCreateRuntime: async () => createRuntime(session) as any,
+      turnCoordinator,
+      clearAttachments: () => {}, takeAttachments: () => [], logsDir: createTestLogsDir(),
+      setActiveForkBaseLeaf: () => {}, clearActiveForkBaseLeaf: () => {},
+    });
+    expect(toolEndedAt).toBeGreaterThan(0);
+    expect(callbackAt).toBeGreaterThanOrEqual(toolEndedAt);
+    expect(ambientTurnId).toBe("turn-settled");
+    expect(evidence).toMatchObject({
+      settlement: "idle",
+      oldTurnId: "turn-settled",
+      pendingSteering: ["queued steer"],
+      pendingFollowUps: [],
+    });
+    expect(clearQueueCalls).toBe(1);
+    expect(result).toMatchObject({ status: "tool_complete", abortCause: "goal_deadline_checkpoint" });
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("runAgentPrompt does not treat abort resolution as prompt settlement", async () => {
+  const restoreEnv = setEnv({ PICLAW_TURN_AUTO_RECOVERY_ENABLED: "0" });
+  initDatabase();
+  let evidence: any = null;
+  class StubSession {
+    sessionManager = { getLeafId: () => "leaf-goal-prompt-hung" };
+    isStreaming = false;
+    isCompacting = false;
+    isRetrying = false;
+    subscribe() { return () => {}; }
+    async prompt() {
+      this.isStreaming = true;
+      await new Promise<void>(() => {});
+    }
+    async abort() { this.isStreaming = false; }
+  }
+  try {
+    const session = new StubSession();
+    const turnCoordinator = new AgentTurnCoordinator({ takeAttachments: () => [], touchSession: () => {}, recordMessageUsage: () => {} });
+    const startedAt = Date.now();
+    const result = await runAgentPrompt("checkpoint", "web:goal-prompt-hung", {
+      timeoutMs: 80, turnId: "turn-prompt-hung",
+      goalDeadlineCheckpoint: { reserveMs: 50, tryLatch: () => true },
+      onGoalDeadlineCheckpoint: async (value) => { evidence = value; return false; },
+    }, {
+      getOrCreateRuntime: async () => createRuntime(session) as any,
+      turnCoordinator,
+      clearAttachments: () => {}, takeAttachments: () => [], logsDir: createTestLogsDir(),
+      setActiveForkBaseLeaf: () => {}, clearActiveForkBaseLeaf: () => {},
+    });
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(evidence).toMatchObject({ settlement: "abort_failed", oldTurnId: "turn-prompt-hung" });
+    expect(evidence.abortError).toContain("did not settle");
+    expect(result.goalDeadlineCheckpoint).toBeUndefined();
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("runAgentPrompt bounds an abort that never resolves and reports no idle checkpoint", async () => {
+  const restoreEnv = setEnv({ PICLAW_TURN_AUTO_RECOVERY_ENABLED: "0" });
+  initDatabase();
+  let rejectPrompt!: (error: Error) => void;
+  let evidence: any = null;
+  class StubSession {
+    private listeners: Array<(event: any) => void> = [];
+    sessionManager = { getLeafId: () => "leaf-goal-hung-abort" };
+    isStreaming = false;
+    isCompacting = false;
+    isRetrying = false;
+    subscribe(listener: (event: any) => void) { this.listeners.push(listener); return () => {}; }
+    async prompt() {
+      this.isStreaming = true;
+      await new Promise<void>((_resolve, reject) => { rejectPrompt = reject; });
+    }
+    async abort() {
+      this.isStreaming = false;
+      rejectPrompt(new Error("aborted"));
+      await new Promise<void>(() => {});
+    }
+  }
+  try {
+    const startedAt = Date.now();
+    const session = new StubSession();
+    const turnCoordinator = new AgentTurnCoordinator({ takeAttachments: () => [], touchSession: () => {}, recordMessageUsage: () => {} });
+    const result = await runAgentPrompt("checkpoint", "web:goal-hung-abort", {
+      timeoutMs: 80,
+      turnId: "turn-hung-abort",
+      goalDeadlineCheckpoint: { reserveMs: 50, tryLatch: () => true },
+      onGoalDeadlineCheckpoint: async (value) => { evidence = value; return false; },
+    }, {
+      getOrCreateRuntime: async () => createRuntime(session) as any,
+      turnCoordinator,
+      clearAttachments: () => {}, takeAttachments: () => [], logsDir: createTestLogsDir(),
+      setActiveForkBaseLeaf: () => {}, clearActiveForkBaseLeaf: () => {},
+    });
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(evidence).toMatchObject({ settlement: "abort_failed", oldTurnId: "turn-hung-abort" });
+    expect(evidence.abortError).toContain("hard prompt deadline");
+    expect(result.goalDeadlineCheckpoint).toBeUndefined();
+  } finally {
+    restoreEnv();
+  }
+});
+
 test("runAgentPrompt recovery loop guard numeric env rejects malformed suffixes", async () => {
   const restoreEnv = setEnv({
     PICLAW_TURN_AUTO_RECOVERY_ENABLED: "1",

@@ -542,6 +542,8 @@ test("direct chat tool relay persists steering rows when the target session is s
   ];
   const events: Array<{ type: string; data: any }> = [];
   const queuedSteers: Array<{ chatJid: string; text: string; behavior: string }> = [];
+  let releaseSteer!: () => void;
+  const steerGate = new Promise<void>((resolve) => { releaseSteer = resolve; });
 
   const webMod = await import("../../../src/channels/web.js");
   const agentPool = {
@@ -553,6 +555,7 @@ test("direct chat tool relay persists steering rows when the target session is s
     isActive: (chatJid: string) => chatJid === "web:target",
     queueStreamingMessage: async (chatJid: string, text: string, behavior: string) => {
       queuedSteers.push({ chatJid, text, behavior });
+      await steerGate;
       return { queued: true };
     },
     getContextUsageForChat: async () => null,
@@ -567,21 +570,28 @@ test("direct chat tool relay persists steering rows when the target session is s
 
   const { createDirectChatToolRelayHandler } = await import("../../../src/extensions/chat-tool-runtime.js");
   const relay = createDirectChatToolRelayHandler(agentPool as any, {
-    handleAgentMessage: (req, pathname) => (web as any).handleAgentMessage(req, pathname),
+    handleAgentMessage: (req, pathname, onAccepted) => (web as any).handleAgentMessage(req, pathname, onAccepted),
   }, {
     getAgentDisplayName: () => "Smith",
     getChatBranchByChatJid: (chatJid) => knownChats.find((chat) => chat.chat_jid === chatJid) ?? null,
     getChatBranchByAgentName: (agentName) => knownChats.find((chat) => chat.agent_name === agentName) ?? null,
+    ackTimeoutMs: 50,
   });
 
-  const result = await relay({
-    source_chat_jid: "web:source",
-    target_agent_name: "@target",
-    content: "Please adjust the active direct run.",
-    mode: "steer",
-  });
+  const result = await Promise.race([
+    relay({
+      source_chat_jid: "web:source",
+      target_agent_name: "@target",
+      content: "Please adjust the active direct run.",
+      mode: "steer",
+    }),
+    Bun.sleep(100).then(() => { throw new Error("sender remained blocked behind the recipient steer queue"); }),
+  ]);
 
-  expect(result.queued).toBe("steer");
+  expect(result.queued).toBeUndefined();
+  expect(result.delivery_disposition).toBe("accepted");
+  expect(result.acknowledged).toBe(true);
+  expect(result.thread_id).toBeNull();
   expect(result.relayed).toBe(true);
   expect(result.created).toBe(true);
   expect(result.row_id).toBeTruthy();
@@ -589,6 +599,9 @@ test("direct chat tool relay persists steering rows when the target session is s
   expect(queuedSteers[0].chatJid).toBe("web:target");
   expect(queuedSteers[0].behavior).toBe("steer");
   expect(events.some((event) => event.type === "new_post" && event.data?.chat_jid === "web:target")).toBe(true);
+
+  releaseSteer();
+  await Bun.sleep(0);
 
   const timeline = db.getTimeline("web:target", 10);
   expect(timeline).toHaveLength(1);
@@ -2153,7 +2166,7 @@ test("processChat publishes draft fallback when final result is missing", async 
   expect(last.data.content).toContain("draft only");
 });
 
-test("processChat surfaces draft as informational when tool-complete has no final prose", async () => {
+test("processChat commits tool-complete draft output in the terminal callback exactly once", async () => {
   const ws = createTempWorkspace("piclaw-web-channel-");
   cleanupWorkspace = ws.cleanup;
   restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
@@ -2188,7 +2201,9 @@ test("processChat surfaces draft as informational when tool-complete has no fina
           type: "message_update",
           assistantMessageEvent: { type: "text_delta", delta: "tool-backed draft" },
         });
-        return { status: "tool_complete", result: null, attachments: [] };
+        const output = { status: "tool_complete" as const, result: null, attachments: [] };
+        expect(await options.onTerminalOutput?.(output)).toBe(true);
+        return output;
       },
       getContextUsageForChat: async () => null,
     },
@@ -2204,6 +2219,7 @@ test("processChat surfaces draft as informational when tool-complete has no fina
     kind: "tool_complete",
     draft_recovered: true,
   }));
+  expect(timeline.filter((item: any) => item.data.type === "agent_response")).toHaveLength(1);
 });
 
 test("processChat final first turn does not consume a queued placeholder", async () => {
@@ -2667,21 +2683,20 @@ test("processChat queues at most one automatic tool-budget continuation per thre
   `).get("web:test-tool-budget-lineage-once", RECOVERY_CONTINUATION_PROMPT) as any).toMatchObject({ count: 1 });
 });
 
-test("processChat durably hands protected recovery to one ordinary tool-enabled continuation", async () => {
+test("processChat completes protected recovery internally without a synthetic user message", async () => {
   const ws = createTempWorkspace("piclaw-web-channel-");
   cleanupWorkspace = ws.cleanup;
   restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
 
   const db = await import("../../../src/db.js");
   const { TOOL_ENABLED_RECOVERY_CONTINUATION_PROMPT } = await import("../../../src/agent-pool/context-pressure-retry.js");
-  const { PROTECTED_RECOVERY_CONTROL_LABEL } = await import("../../../src/agent-pool/protected-recovery-control-intent.js");
+  const { runWithProtectedRecoveryHandoff } = await import("../../../src/agent-pool/protected-recovery-handoff.js");
   db.initDatabase();
   db.getDb().exec("DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
   db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
 
-  const rootMessageId = `msg-${Math.random()}`;
-  const rootRowId = db.storeMessage({
-    id: rootMessageId,
+  db.storeMessage({
+    id: `msg-${Math.random()}`,
     chat_jid: "web:default",
     sender: "user",
     sender_name: "User",
@@ -2690,7 +2705,6 @@ test("processChat durably hands protected recovery to one ordinary tool-enabled 
     is_from_me: false,
     is_bot_message: false,
   });
-  db.getDb().prepare("UPDATE messages SET thread_id = ? WHERE rowid = ?").run(rootRowId, rootRowId);
 
   const prompts: string[] = [];
   const protectedDraft = "I cannot continue because workspace tools are unavailable.";
@@ -2699,55 +2713,631 @@ test("processChat durably hands protected recovery to one ordinary tool-enabled 
     queue: { enqueue: () => {} },
     agentPool: {
       setSessionBinder: () => {},
+      runAgent: async (prompt: string, _chatJid: string, options: any) => runWithProtectedRecoveryHandoff(
+        prompt,
+        options,
+        async (nextPrompt: string, nextOptions: any) => {
+          prompts.push(nextPrompt);
+          if (prompts.length === 1) {
+            nextOptions.onEvent?.({ type: "message_update", assistantMessageEvent: { type: "text_start" } });
+            nextOptions.onEvent?.({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: protectedDraft } });
+            return {
+              status: "error",
+              error: "Protected recovery requires its internal tool-restored continuation.",
+              result: null,
+              attachments: [],
+              requiresToolEnabledContinuation: true,
+              recovery: { attemptsUsed: 1, totalElapsedMs: 1000, recovered: false, exhausted: true, lastClassifier: "tool_activity", strategyHistory: ["retry"], diagnostics: [] },
+            };
+          }
+          return { status: "success", result: "Release completed with tools.", attachments: [] };
+        },
+      ),
+      getContextUsageForChat: async () => null,
+    },
+  });
+
+  await web.processChat("web:default", "default");
+
+  expect(prompts).toEqual([expect.any(String), TOOL_ENABLED_RECOVERY_CONTINUATION_PROMPT]);
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND is_bot_message = 0`).get("web:default") as any).toMatchObject({ count: 1 });
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND is_bot_message = 0 AND content = ?`).get("web:default", TOOL_ENABLED_RECOVERY_CONTINUATION_PROMPT) as any).toMatchObject({ count: 0 });
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND is_bot_message = 1 AND content = ?`).get("web:default", protectedDraft) as any).toMatchObject({ count: 0 });
+  const timeline = db.getTimeline("web:default", 20);
+  expect(timeline.filter((item: any) => item.data.type === "agent_response").some((item: any) => String(item.data.content).includes("Release completed with tools"))).toBe(true);
+  expect(web.getQueuedFollowupItems("web:default")).toHaveLength(0);
+});
+
+test("durable processChat externalizes one protected child then completes one post-compaction internal resume", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+
+  const db = await import("../../../src/db.js");
+  const { TOOL_ENABLED_RECOVERY_CONTINUATION_PROMPT } = await import("../../../src/agent-pool/context-pressure-retry.js");
+  const { runWithProtectedRecoveryHandoff } = await import("../../../src/agent-pool/protected-recovery-handoff.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+  const sourceTimestamp = new Date().toISOString();
+  const accepted = db.storeAcceptedChatMessageSource({
+    id: `msg-${Math.random()}`,
+    chat_jid: "web:default",
+    sender: "user",
+    sender_name: "User",
+    content: "finish the durable release",
+    timestamp: sourceTimestamp,
+    is_from_me: false,
+    is_bot_message: false,
+  }).source;
+
+  const prompts: string[] = [];
+  const modes: string[] = [];
+  const webMod = await import("../../../src/channels/web.js");
+  const web = new (webMod.WebChannel as any)({
+    queue: { enqueue: () => {} },
+    agentPool: {
+      setSessionBinder: () => {},
       runAgent: async (prompt: string, _chatJid: string, options: any) => {
-        prompts.push(prompt);
-        if (prompts.length === 1) {
-          options.onEvent?.({ type: "message_update", assistantMessageEvent: { type: "text_start" } });
-          options.onEvent?.({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: protectedDraft } });
-          return {
-            status: "error",
-            error: "Protected recovery completed without execution tools; continuing once in an ordinary tool-enabled turn.",
-            result: null,
-            attachments: [],
-            requiresToolEnabledContinuation: true,
-            nextAction: "Continue automatically in one ordinary turn with the restored tool baseline.",
-            recovery: { attemptsUsed: 1, totalElapsedMs: 1000, recovered: false, exhausted: true, lastClassifier: "tool_activity", strategyHistory: ["retry"], diagnostics: [] },
-          };
+        modes.push(options.protectedRecoveryHandoffMode ?? "legacy");
+        const output = await runWithProtectedRecoveryHandoff(
+          prompt,
+          options,
+          async (nextPrompt: string, nextOptions: any) => {
+            prompts.push(nextPrompt);
+            if (prompts.length === 1) {
+              return {
+                status: "error", result: null, error: "durable external handoff required",
+                requiresToolEnabledContinuation: true,
+                protectedRecoveryHandoff: { afterSuccessfulCompaction: false },
+              };
+            }
+            if (prompts.length === 2) {
+              expect(nextOptions.turnId).toBe(options.turnId);
+              return {
+                status: "error", result: null, error: "post-compaction internal resume required",
+                requiresToolEnabledContinuation: true,
+                protectedRecoveryHandoff: { afterSuccessfulCompaction: true },
+              };
+            }
+            expect(nextOptions.protectedRecoveryInternalResume).toBe(true);
+            expect(nextOptions.turnId).toBe(options.turnId);
+            return { status: "success", result: "Durable release completed with tools.", attachments: [] };
+          },
+        );
+        if ((output.status === "success" || output.status === "tool_complete") && options.onTerminalOutput) {
+          await options.onTerminalOutput(output);
+        } else if (output.requiresToolEnabledContinuation
+          && options.protectedRecoveryHandoffMode === "durable_externalize") {
+          await options.onProtectedRecoveryHandoff?.(output);
         }
-        return { status: "success", result: "Release completed with tools.", attachments: [] };
+        return output;
       },
       getContextUsageForChat: async () => null,
     },
   });
 
   await web.processChat("web:default", "default");
-  const continuation = db.getDb().prepare(`
-    SELECT content, content_blocks, thread_id
-    FROM messages
-    WHERE chat_jid = ? AND is_bot_message = 0 AND content = ?
-  `).get("web:default", PROTECTED_RECOVERY_CONTROL_LABEL) as any;
-  expect(continuation).toMatchObject({ content: PROTECTED_RECOVERY_CONTROL_LABEL, thread_id: rootRowId });
-  expect(JSON.parse(continuation.content_blocks)).toEqual([
-    expect.objectContaining({
-      type: "control_intent",
-      intent: "protected_recovery_continuation",
-      source_message_id: rootMessageId,
-      source_row_id: rootRowId,
-      thread_id: rootRowId,
-    }),
-  ]);
-  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND content = ?`).get("web:default", TOOL_ENABLED_RECOVERY_CONTINUATION_PROMPT) as any).toMatchObject({ count: 0 });
-  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND is_bot_message = 1 AND content = ?`).get("web:default", protectedDraft) as any).toMatchObject({ count: 0 });
-  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND is_bot_message = 1 AND content LIKE ?`).get("web:default", "%Protected recovery completed without execution tools%") as any).toMatchObject({ count: 0 });
-  await web.processChat("web:default", "default", rootRowId);
 
+  expect(db.getChatOperationDisposition(accepted.sourceSeq)).toMatchObject({
+    outcome: "interrupted", cause: "protected_recovery_continuation_registered",
+  });
+  const child = db.peekNextAcceptedChatSource("web:default")!;
+  expect(child).toMatchObject({ sourceKind: "protected_continuation", payloadRef: `accepted-source:${accepted.sourceSeq}` });
+  expect(db.getChatCursor("web:default")).toBe(sourceTimestamp);
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages
+    WHERE chat_jid = ? AND is_bot_message = 1 AND content = 'Recovery continuation scheduled.'`)
+    .get("web:default") as any).toMatchObject({ count: 1 });
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages
+    WHERE chat_jid = ? AND is_bot_message = 0 AND content = ?`)
+    .get("web:default", TOOL_ENABLED_RECOVERY_CONTINUATION_PROMPT) as any).toMatchObject({ count: 0 });
+
+  await web.processChat("web:default", "default");
+
+  expect(modes).toEqual(["durable_externalize", "durable_continuation"]);
+  expect(prompts).toHaveLength(3);
   expect(prompts[1]).toContain(TOOL_ENABLED_RECOVERY_CONTINUATION_PROMPT);
-  const timeline = db.getTimeline("web:default", 20);
-  expect(timeline.filter((item: any) => item.data.type === "agent_response").some((item: any) => String(item.data.content).includes("Release completed with tools"))).toBe(true);
+  expect(prompts[2]).toBe(TOOL_ENABLED_RECOVERY_CONTINUATION_PROMPT);
+  expect(db.getChatOperationDisposition(child.sourceSeq)).toMatchObject({ outcome: "succeeded" });
+  expect(db.getChatOperation("web:default")).toBeNull();
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages
+    WHERE chat_jid = ? AND is_bot_message = 1 AND content = 'Durable release completed with tools.'`)
+    .get("web:default") as any).toMatchObject({ count: 1 });
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages
+    WHERE chat_jid = ? AND is_bot_message = 1 AND content_blocks LIKE '%blank_final%'`)
+    .get("web:default") as any).toMatchObject({ count: 0 });
   expect(web.getQueuedFollowupItems("web:default")).toHaveLength(0);
 });
 
-test("processChat keeps the source pending when protected-recovery handoff persistence fails", async () => {
+test("durable Goal deadline checkpoint commits one visible successor and replays carried steering once", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+
+  const db = await import("../../../src/db.js");
+  const runtime = await import("../../../src/addons/runtime-contributions.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM chat_goal_continuation_intents; DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+  const accepted = db.storeAcceptedChatMessageSource({
+    id: `msg-${crypto.randomUUID()}`,
+    chat_jid: "web:default",
+    sender: "user",
+    sender_name: "User",
+    content: "finish issue 917",
+    timestamp: new Date().toISOString(),
+    is_from_me: false,
+    is_bot_message: false,
+  }).source;
+
+  const prompts: string[] = [];
+  const checkpointId = `checkpoint-${crypto.randomUUID()}`;
+  let scheduled = 0;
+  const scheduledGenerations: number[] = [];
+  const provider = {
+    tryLatch(input: any) {
+      return { ...input, goalId: "goal-917", objective: "Finish issue 917", planFingerprint: "plan-v1", expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    },
+    revalidate(lease: any) {
+      return {
+        action: "continue" as const,
+        goalId: lease.goalId,
+        objective: lease.objective,
+        planFingerprint: "plan-v1",
+        visibleText: "Goal checkpoint scheduled.",
+        continuationText: "Continue issue 917",
+      };
+    },
+    markScheduled(_lease: any, continuation: { generation: number }) {
+      expect(db.getChatOperation("web:default")).toBeNull();
+      scheduled += 1;
+      scheduledGenerations.push(continuation.generation);
+    },
+    release() {},
+    resolveContinuation() { return { status: "continue" as const, content: "Continue issue 917 with tools" }; },
+  };
+  const unregister = runtime.registerAddonGoalDeadlineCheckpointProvider(provider);
+  try {
+    const webMod = await import("../../../src/channels/web.js");
+    const web = new (webMod.WebChannel as any)({
+      queue: { enqueue: () => {} },
+      agentPool: {
+        setSessionBinder: () => {},
+        runAgent: async (prompt: string, _chatJid: string, options: any) => {
+          prompts.push(prompt);
+          if (prompts.length === 1) {
+            const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+            expect(options.goalDeadlineCheckpoint.tryLatch({
+              checkpointId,
+              oldTurnId: options.turnId,
+              timeoutMs: 3_600_000,
+              reserveMs: options.goalDeadlineCheckpoint.reserveMs,
+              deadlineAt,
+              triggeredAt: new Date().toISOString(),
+            })).toBe(true);
+            const operation = db.getChatOperation("web:default")!;
+            const steerId = `steer-${crypto.randomUUID()}`;
+            db.storeMessage({
+              id: steerId,
+              chat_jid: "web:default",
+              sender: "user",
+              sender_name: "User",
+              content: "also verify restart safety",
+              timestamp: new Date().toISOString(),
+              is_from_me: false,
+              is_bot_message: false,
+              is_steering_message: true,
+            });
+            expect(db.registerChatOperationIntent("web:default", {
+              operationId: operation.operationId,
+              sourceSeq: operation.sourceSeq,
+              phase: operation.phase,
+              generation: operation.generation,
+            }, {
+              sourceKind: "steer",
+              sourceId: steerId,
+              acceptedAt: new Date().toISOString(),
+              payloadRef: `message:${steerId}`,
+            }).status).toBe("registered");
+            expect(await options.onGoalDeadlineCheckpoint({
+              checkpointId,
+              oldTurnId: options.turnId,
+              timeoutMs: 3_600_000,
+              reserveMs: options.goalDeadlineCheckpoint.reserveMs,
+              deadlineAt,
+              triggeredAt: new Date().toISOString(),
+              settledAt: new Date().toISOString(),
+              settlement: "idle",
+              abortError: null,
+              pendingSteering: ["also verify restart safety"],
+              pendingFollowUps: [],
+            })).toBe(true);
+            return { status: "error", result: null, error: "checkpointed", abortCause: "goal_deadline_checkpoint" };
+          }
+          const output = { status: "success" as const, result: "Issue 917 completed after restart-safe continuation.", attachments: [] };
+          await options.onTerminalOutput(output);
+          return output;
+        },
+        getContextUsageForChat: async () => null,
+      },
+    });
+
+    await web.processChat("web:default", "default");
+    expect(scheduled).toBe(1);
+    expect(scheduledGenerations).toEqual([1]);
+    expect(db.getChatOperationDisposition(accepted.sourceSeq)).toMatchObject({ outcome: "interrupted", cause: "goal_deadline_checkpoint" });
+    const successor = db.peekNextAcceptedChatSource("web:default")!;
+    expect(successor.sourceKind).toBe("goal_continuation");
+    expect(db.getGoalContinuationCarriedIntentSources(successor.sourceSeq).map((item: any) => item.payloadRef))
+      .toEqual([expect.stringMatching(/^message:steer-/)]);
+    expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND content = 'Goal checkpoint scheduled.'`)
+      .get("web:default") as any).toMatchObject({ count: 1 });
+
+    await web.processChat("web:default", "default");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("Continue issue 917 with tools");
+    expect(prompts[1]).toContain("also verify restart safety");
+    expect(db.getChatOperationDisposition(successor.sourceSeq)).toMatchObject({ outcome: "succeeded" });
+    expect(db.peekNextAcceptedChatSource("web:default")).toBeNull();
+    expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND content = 'Issue 917 completed after restart-safe continuation.'`)
+      .get("web:default") as any).toMatchObject({ count: 1 });
+  } finally {
+    unregister();
+  }
+});
+
+test("non-idle Goal deadline evidence blocks the durable owner without completing or scheduling it", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+  const db = await import("../../../src/db.js");
+  const runtime = await import("../../../src/addons/runtime-contributions.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM chat_goal_continuation_intents; DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+  const source = db.storeAcceptedChatMessageSource({
+    id: `msg-${crypto.randomUUID()}`, chat_jid: "web:default", sender: "user", sender_name: "User",
+    content: "do not overlap tools", timestamp: new Date().toISOString(), is_from_me: false, is_bot_message: false,
+  }).source;
+  const provider = {
+    tryLatch: (input: any) => ({ ...input, goalId: "goal-non-idle", objective: "Do not overlap", planFingerprint: "plan", expiresAt: new Date(Date.now() + 60_000).toISOString() }),
+    revalidate: (lease: any) => ({ action: "continue" as const, goalId: lease.goalId, objective: lease.objective, planFingerprint: "plan", visibleText: "Must not persist", continuationText: "Continue" }),
+    markScheduled: () => { throw new Error("non-idle checkpoint must not schedule"); }, release() {},
+    resolveContinuation: () => ({ status: "suppress" as const }),
+  };
+  const unregister = runtime.registerAddonGoalDeadlineCheckpointProvider(provider);
+  try {
+    const webMod = await import("../../../src/channels/web.js");
+    const web = new (webMod.WebChannel as any)({
+      queue: { enqueue: () => {} },
+      agentPool: {
+        setSessionBinder: () => {},
+        runAgent: async (_prompt: string, _chatJid: string, options: any) => {
+          const checkpointId = `checkpoint-${crypto.randomUUID()}`;
+          const deadlineAt = new Date().toISOString();
+          expect(options.goalDeadlineCheckpoint.tryLatch({ checkpointId, oldTurnId: options.turnId, timeoutMs: 100,
+            reserveMs: options.goalDeadlineCheckpoint.reserveMs, deadlineAt, triggeredAt: deadlineAt })).toBe(true);
+          expect(await options.onGoalDeadlineCheckpoint({
+            checkpointId, oldTurnId: options.turnId, timeoutMs: 100, reserveMs: options.goalDeadlineCheckpoint.reserveMs,
+            deadlineAt, triggeredAt: deadlineAt, settledAt: deadlineAt, settlement: "abort_failed",
+            abortError: "active tool remained", pendingSteering: [], pendingFollowUps: [],
+          })).toBe(false);
+          return { status: "error", result: null, error: "checkpoint did not settle", abortCause: "goal_deadline_checkpoint" };
+        },
+        getContextUsageForChat: async () => null,
+      },
+    });
+    await web.processChat("web:default", "default");
+    expect(db.getChatOperation("web:default")).toMatchObject({ sourceSeq: source.sourceSeq, phase: "blocked" });
+    expect(db.getChatOperationDisposition(source.sourceSeq)).toBeNull();
+    expect(db.peekNextAcceptedChatSource("web:default")?.sourceSeq).toBe(source.sourceSeq);
+    expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND content = 'Must not persist'`)
+      .get("web:default") as any).toMatchObject({ count: 0 });
+  } finally {
+    unregister();
+  }
+});
+
+test("Goal deadline checkpoint releases its exact lease when pre-commit revalidation throws", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+  const db = await import("../../../src/db.js");
+  const runtime = await import("../../../src/addons/runtime-contributions.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM chat_goal_continuation_intents; DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+  const source = db.storeAcceptedChatMessageSource({
+    id: `msg-${crypto.randomUUID()}`, chat_jid: "web:default", sender: "user", sender_name: "User",
+    content: "release failed checkpoint lease", timestamp: new Date().toISOString(), is_from_me: false, is_bot_message: false,
+  }).source;
+  let releases = 0;
+  const provider = {
+    tryLatch: (input: any) => ({ ...input, goalId: "goal-release", objective: "Release safely", planFingerprint: "plan", expiresAt: new Date(Date.now() + 60_000).toISOString() }),
+    revalidate: () => { throw new Error("Goal state read failed"); },
+    markScheduled: () => { throw new Error("failed revalidation must not schedule"); },
+    release: () => { releases += 1; },
+    resolveContinuation: () => ({ status: "suppress" as const }),
+  };
+  const unregister = runtime.registerAddonGoalDeadlineCheckpointProvider(provider as any);
+  try {
+    const webMod = await import("../../../src/channels/web.js");
+    const web = new (webMod.WebChannel as any)({
+      queue: { enqueue: () => {} },
+      agentPool: {
+        setSessionBinder: () => {},
+        runAgent: async (_prompt: string, _chatJid: string, options: any) => {
+          const checkpointId = `checkpoint-${crypto.randomUUID()}`;
+          const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+          expect(options.goalDeadlineCheckpoint.tryLatch({ checkpointId, oldTurnId: options.turnId, timeoutMs: 3_600_000,
+            reserveMs: options.goalDeadlineCheckpoint.reserveMs, deadlineAt, triggeredAt: new Date().toISOString() })).toBe(true);
+          expect(await options.onGoalDeadlineCheckpoint({
+            checkpointId, oldTurnId: options.turnId, timeoutMs: 3_600_000,
+            reserveMs: options.goalDeadlineCheckpoint.reserveMs, deadlineAt, triggeredAt: new Date().toISOString(),
+            settledAt: new Date().toISOString(), settlement: "idle", abortError: null, pendingSteering: [], pendingFollowUps: [],
+          })).toBe(false);
+          return { status: "error", result: null, error: "checkpoint failed", abortCause: "goal_deadline_checkpoint" };
+        },
+        getContextUsageForChat: async () => null,
+      },
+    });
+    await web.processChat("web:default", "default");
+    expect(releases).toBe(1);
+    expect(db.getChatOperation("web:default")).toMatchObject({ sourceSeq: source.sourceSeq, phase: "blocked" });
+    expect(db.getChatOperationDisposition(source.sourceSeq)).toBeNull();
+    expect(db.peekNextAcceptedChatSource("web:default")?.sourceSeq).toBe(source.sourceSeq);
+  } finally {
+    unregister();
+  }
+});
+
+test("Goal deadline checkpoint observes an operation cancellation after latching and creates no successor", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+
+  const db = await import("../../../src/db.js");
+  const runtime = await import("../../../src/addons/runtime-contributions.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM chat_goal_continuation_intents; DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+  const source = db.storeAcceptedChatMessageSource({
+    id: `msg-${crypto.randomUUID()}`, chat_jid: "web:default", sender: "user", sender_name: "User",
+    content: "cancel this goal safely", timestamp: new Date().toISOString(), is_from_me: false, is_bot_message: false,
+  }).source;
+  const provider = {
+    tryLatch: (input: any) => ({ ...input, goalId: "goal-cancel", objective: "Cancel safely", planFingerprint: "plan", expiresAt: new Date(Date.now() + 60_000).toISOString() }),
+    revalidate: (lease: any) => ({ action: "continue" as const, goalId: lease.goalId, objective: lease.objective, planFingerprint: "plan", visibleText: "Should not continue", continuationText: "Continue" }),
+    markScheduled: () => { throw new Error("cancelled checkpoint must not schedule"); },
+    release() {},
+    resolveContinuation: () => ({ status: "suppress" as const }),
+  };
+  const unregister = runtime.registerAddonGoalDeadlineCheckpointProvider(provider);
+  try {
+    const webMod = await import("../../../src/channels/web.js");
+    const web = new (webMod.WebChannel as any)({
+      queue: { enqueue: () => {} },
+      agentPool: {
+        setSessionBinder: () => {},
+        runAgent: async (_prompt: string, _chatJid: string, options: any) => {
+          const checkpointId = `checkpoint-${crypto.randomUUID()}`;
+          const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+          expect(options.goalDeadlineCheckpoint.tryLatch({ checkpointId, oldTurnId: options.turnId, timeoutMs: 3_600_000,
+            reserveMs: options.goalDeadlineCheckpoint.reserveMs, deadlineAt, triggeredAt: new Date().toISOString() })).toBe(true);
+          const operation = db.getChatOperation("web:default")!;
+          expect(db.cancelChatOperation("web:default", {
+            operationId: operation.operationId, sourceSeq: operation.sourceSeq, phase: operation.phase, generation: operation.generation,
+          }, { cause: "user_abort", requestedAt: new Date().toISOString() }).status).toBe("applied");
+          expect(await options.onGoalDeadlineCheckpoint({
+            checkpointId, oldTurnId: options.turnId, timeoutMs: 3_600_000,
+            reserveMs: options.goalDeadlineCheckpoint.reserveMs, deadlineAt, triggeredAt: new Date().toISOString(),
+            settledAt: new Date().toISOString(), settlement: "idle", abortError: null, pendingSteering: [], pendingFollowUps: [],
+          })).toBe(true);
+          return { status: "error", result: null, error: "cancelled", abortCause: "goal_deadline_checkpoint" };
+        },
+        getContextUsageForChat: async () => null,
+      },
+    });
+
+    await web.processChat("web:default", "default");
+    expect(db.getChatOperationDisposition(source.sourceSeq)).toMatchObject({ outcome: "cancelled", cause: "user_abort" });
+    expect(db.peekNextAcceptedChatSource("web:default")).toBeNull();
+    expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND content = 'Should not continue'`)
+      .get("web:default") as any).toMatchObject({ count: 0 });
+  } finally {
+    unregister();
+  }
+});
+
+for (const goalAction of ["complete", "stop"] as const) {
+  test(`Goal ${goalAction} after deadline latch wins atomically and creates no successor`, async () => {
+    const ws = createTempWorkspace("piclaw-web-channel-");
+    cleanupWorkspace = ws.cleanup;
+    restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+
+    const db = await import("../../../src/db.js");
+    const runtime = await import("../../../src/addons/runtime-contributions.js");
+    db.initDatabase();
+    db.getDb().exec("DELETE FROM chat_goal_continuation_intents; DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+    db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+    const source = db.storeAcceptedChatMessageSource({
+      id: `msg-${crypto.randomUUID()}`, chat_jid: "web:default", sender: "user", sender_name: "User",
+      content: `let Goal ${goalAction} win`, timestamp: new Date().toISOString(), is_from_me: false, is_bot_message: false,
+    }).source;
+    let currentAction: "continue" | "complete" | "stop" = "continue";
+    const visibleText = goalAction === "complete" ? "Goal completed: verified" : "Goal stopped: user needed";
+    const provider = {
+      tryLatch: (input: any) => ({ ...input, goalId: "goal-race", objective: "Respect Goal state", planFingerprint: "plan", expiresAt: new Date(Date.now() + 60_000).toISOString() }),
+      revalidate: (lease: any) => ({
+        action: currentAction,
+        goalId: lease.goalId,
+        objective: lease.objective,
+        planFingerprint: "plan",
+        visibleText: currentAction === "continue" ? "Must not continue" : visibleText,
+        ...(currentAction === "continue" ? { continuationText: "Continue" } : {}),
+      }),
+      markScheduled: () => { throw new Error(`${goalAction} checkpoint must not schedule`); },
+      release() {},
+      resolveContinuation: () => ({ status: "suppress" as const }),
+    };
+    const unregister = runtime.registerAddonGoalDeadlineCheckpointProvider(provider as any);
+    try {
+      const webMod = await import("../../../src/channels/web.js");
+      const web = new (webMod.WebChannel as any)({
+        queue: { enqueue: () => {} },
+        agentPool: {
+          setSessionBinder: () => {},
+          runAgent: async (_prompt: string, _chatJid: string, options: any) => {
+            const checkpointId = `checkpoint-${crypto.randomUUID()}`;
+            const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+            expect(options.goalDeadlineCheckpoint.tryLatch({ checkpointId, oldTurnId: options.turnId, timeoutMs: 3_600_000,
+              reserveMs: options.goalDeadlineCheckpoint.reserveMs, deadlineAt, triggeredAt: new Date().toISOString() })).toBe(true);
+            currentAction = goalAction;
+            expect(await options.onGoalDeadlineCheckpoint({
+              checkpointId, oldTurnId: options.turnId, timeoutMs: 3_600_000,
+              reserveMs: options.goalDeadlineCheckpoint.reserveMs, deadlineAt, triggeredAt: new Date().toISOString(),
+              settledAt: new Date().toISOString(), settlement: "idle", abortError: null, pendingSteering: [], pendingFollowUps: [],
+            })).toBe(true);
+            return { status: "error", result: null, error: `Goal ${goalAction}`, abortCause: "goal_deadline_checkpoint" };
+          },
+          getContextUsageForChat: async () => null,
+        },
+      });
+
+      await web.processChat("web:default", "default");
+      expect(db.getChatOperationDisposition(source.sourceSeq)).toMatchObject({
+        outcome: "succeeded",
+        cause: `goal_deadline_goal_${goalAction}`,
+      });
+      expect(db.peekNextAcceptedChatSource("web:default")).toBeNull();
+      expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND content = ?`)
+        .get("web:default", visibleText) as any).toMatchObject({ count: 1 });
+    } finally {
+      unregister();
+    }
+  });
+}
+
+test("durable protected handoff rolls back its artifact on successor failure and retries exactly once", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+
+  const db = await import("../../../src/db.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+  const source = db.storeAcceptedChatMessageSource({
+    id: `msg-${crypto.randomUUID()}`,
+    chat_jid: "web:default",
+    sender: "user",
+    sender_name: "User",
+    content: "continue after an atomic successor fault",
+    timestamp: new Date().toISOString(),
+    is_from_me: false,
+    is_bot_message: false,
+  }).source;
+  db.getDb().exec(`CREATE TRIGGER fail_protected_successor
+    BEFORE INSERT ON chat_accepted_sources
+    WHEN NEW.source_kind = 'protected_continuation'
+    BEGIN SELECT RAISE(ABORT, 'forced protected successor failure'); END;`);
+
+  const commits: boolean[] = [];
+  const webMod = await import("../../../src/channels/web.js");
+  const web = new (webMod.WebChannel as any)({
+    queue: { enqueue: () => {} },
+    agentPool: {
+      setSessionBinder: () => {},
+      runAgent: async (_prompt: string, _chatJid: string, options: any) => {
+        expect(options.protectedRecoveryHandoffMode).toBe("durable_externalize");
+        const output = {
+          status: "error" as const,
+          result: null,
+          error: "protected handoff required",
+          requiresToolEnabledContinuation: true,
+          protectedRecoveryHandoff: { afterSuccessfulCompaction: false },
+        };
+        commits.push(Boolean(await options.onProtectedRecoveryHandoff?.(output)));
+        return output;
+      },
+      getContextUsageForChat: async () => null,
+    },
+  });
+
+  await web.processChat("web:default", "default");
+
+  expect(commits).toEqual([false]);
+  const blocked = db.getChatOperation("web:default")!;
+  expect(blocked).toMatchObject({ sourceSeq: source.sourceSeq, phase: "blocked" });
+  expect(db.getChatOperationDisposition(source.sourceSeq)).toBeNull();
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages
+    WHERE chat_jid = ? AND is_bot_message = 1`).get("web:default") as any).toMatchObject({ count: 0 });
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM chat_accepted_sources
+    WHERE chat_jid = ? AND source_kind = 'protected_continuation'`).get("web:default") as any).toMatchObject({ count: 0 });
+
+  db.getDb().exec("DROP TRIGGER fail_protected_successor");
+  expect(db.retryBlockedChatOperation("web:default", {
+    operationId: blocked.operationId,
+    sourceSeq: blocked.sourceSeq,
+    phase: blocked.phase,
+    generation: blocked.generation,
+  }).status).toBe("applied");
+  await web.processChat("web:default", "default");
+
+  expect(commits).toEqual([false, true]);
+  expect(db.getChatOperationDisposition(source.sourceSeq)).toMatchObject({
+    outcome: "interrupted", cause: "protected_recovery_continuation_registered",
+  });
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages
+    WHERE chat_jid = ? AND is_bot_message = 1 AND content = 'Recovery continuation scheduled.'`)
+    .get("web:default") as any).toMatchObject({ count: 1 });
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM chat_accepted_sources
+    WHERE chat_jid = ? AND source_kind = 'protected_continuation'`).get("web:default") as any).toMatchObject({ count: 1 });
+});
+
+test("durable processChat atomically refuses malformed protected lineage with visible terminal evidence", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+
+  const db = await import("../../../src/db.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+  const missingRootSeq = 999_999;
+  db.getDb().prepare(`INSERT INTO chat_accepted_sources
+    (chat_jid, source_class, source_kind, source_id, accepted_at, selectable, payload_ref,
+     frontier_message_id, frontier_cursor_ts, operation_id)
+    VALUES (?, 'prompt', 'protected_continuation', ?, ?, 1, ?, NULL, NULL, NULL)`)
+    .run("web:default", `source:${missingRootSeq}`, new Date().toISOString(), `accepted-source:${missingRootSeq}`);
+  const source = db.peekNextAcceptedChatSource("web:default")!;
+  let runCalls = 0;
+  const webMod = await import("../../../src/channels/web.js");
+  const web = new (webMod.WebChannel as any)({
+    queue: { enqueue: () => {} },
+    agentPool: {
+      setSessionBinder: () => {},
+      runAgent: async () => { runCalls += 1; throw new Error("must not run"); },
+      getContextUsageForChat: async () => null,
+    },
+  });
+
+  await web.processChat("web:default", "default");
+
+  expect(runCalls).toBe(0);
+  expect(db.getChatOperationDisposition(source.sourceSeq)).toMatchObject({
+    outcome: "failed",
+    cause: "protected_continuation_invalid_lineage",
+    provenance: "web_process_chat_protected_refusal",
+  });
+  expect(db.getChatOperation("web:default")).toBeNull();
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages
+    WHERE chat_jid = ? AND is_terminal_agent_reply = 1
+      AND content LIKE 'Protected recovery continuation could not be resumed%'`)
+    .get("web:default") as any).toMatchObject({ count: 1 });
+});
+
+test("processChat never enqueues when an internal handoff invariant escapes AgentPool", async () => {
   const ws = createTempWorkspace("piclaw-web-channel-");
   cleanupWorkspace = ws.cleanup;
   restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
@@ -2786,13 +3376,14 @@ test("processChat keeps the source pending when protected-recovery handoff persi
   });
   web.enqueueQueuedFollowupItem = () => { throw new Error("simulated durable queue failure"); };
 
-  await expect(web.processChat("web:default", "default")).rejects.toThrow("handoff persistence failed");
-  expect(db.getChatCursor("web:default")).toBe("");
-  expect(db.getMessagesSince("web:default", "", "Smith").some((message: any) => message.timestamp === sourceTimestamp)).toBe(true);
+  await web.processChat("web:default", "default");
+  expect(db.getChatCursor("web:default")).toBe(sourceTimestamp);
+  expect(db.getMessagesSince("web:default", "", "Smith").filter((message: any) => !message.is_from_me)).toHaveLength(1);
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_jid = ? AND is_bot_message = 1 AND content_blocks LIKE ?`).get("web:default", "%Internal recovery continuation failed%") as any).toMatchObject({ count: 1 });
   expect(web.getQueuedFollowupItems("web:default")).toHaveLength(0);
 });
 
-test("processChat retains protected-recovery handoff intent when terminal persistence fails", async () => {
+test("processChat rolls back an escaped internal handoff when terminal persistence fails", async () => {
   const ws = createTempWorkspace("piclaw-web-channel-");
   cleanupWorkspace = ws.cleanup;
   restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
@@ -2835,9 +3426,7 @@ test("processChat retains protected-recovery handoff intent when terminal persis
   };
 
   await web.processChat("web:default", "default");
-  expect(web.getQueuedFollowupItems("web:default")).toEqual([
-    expect.objectContaining({ source: "auto-protected-recovery-continuation" }),
-  ]);
+  expect(web.getQueuedFollowupItems("web:default")).toHaveLength(0);
   expect(db.getFailedRun("web:default")).toBeTruthy();
 });
 
@@ -3040,6 +3629,86 @@ test("processChat persists orphan Responses output errors with visible session-r
     kind: "context",
     title: "Session context needs repair",
     classifier: "session_corruption",
+  }));
+});
+
+test("processChat explains a zero-attempt loop-guard suppression instead of calling recovery exhausted", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+
+  const db = await import("../../../src/db.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+  db.storeMessage({
+    id: `msg-${Math.random()}`,
+    chat_jid: "web:default",
+    sender: "user",
+    sender_name: "User",
+    content: "continue",
+    timestamp: new Date().toISOString(),
+    is_from_me: false,
+    is_bot_message: false,
+  });
+
+  const suppressionReason = "Automatic recovery suppressed after 3 repeated failures within 10 minute(s).";
+  const webMod = await import("../../../src/channels/web.js");
+  const web = new (webMod.WebChannel as any)({
+    queue: { enqueue: () => {} },
+    agentPool: {
+      setSessionBinder: () => {},
+      runAgent: async () => ({
+        status: "error",
+        failureCategory: "context_pressure",
+        error: "The operation was aborted.",
+        result: null,
+        attachments: [],
+        recovery: {
+          attemptsUsed: 0,
+          totalElapsedMs: 1000,
+          recovered: false,
+          exhausted: true,
+          lastClassifier: "recovery_suppressed",
+          strategyHistory: [],
+          diagnostics: [{
+            phase: "attempt_failure",
+            attempt: 1,
+            classifier: "recovery_suppressed",
+            strategy: null,
+            reason: suppressionReason,
+            error: "The operation was aborted.",
+            elapsedMs: 1000,
+            hadToolActivity: true,
+            hadPartialOutput: false,
+            hadCompletedTurnOutput: false,
+            hadTerminalTurnOutput: false,
+            hasUnresolvedToolExecution: false,
+            sawCompactionIntent: true,
+            compactionErrorMessage: null,
+          }],
+        },
+      }),
+      getContextUsageForChat: async () => null,
+    },
+  });
+
+  await web.processChat("web:default", "default");
+
+  const timeline = db.getTimeline("web:default", 10);
+  const botMessages = timeline.filter((item: any) => item.data.type === "agent_response");
+  expect(botMessages).toHaveLength(1);
+  expect(botMessages[0].data.content).toContain("Automatic recovery suppressed");
+  expect(botMessages[0].data.content).toContain(suppressionReason);
+  expect(botMessages[0].data.content).not.toContain("Automatic recovery exhausted");
+  expect(JSON.stringify(botMessages[0].data.content_blocks)).not.toContain("Automatic recovery exhausted");
+  expect(botMessages[0].data.content_blocks).toContainEqual(expect.objectContaining({
+    type: "turn_outcome_marker",
+    kind: "recovery",
+    title: "Automatic recovery suppressed",
+    detail: suppressionReason,
+    attempts_used: 0,
+    classifier: "recovery_suppressed",
   }));
 });
 
@@ -3885,6 +4554,175 @@ test("processChat publishes final draft fallback even after an intermediate turn
   // "No final reply" marker is now in content_blocks, not the message text
   const blocks = timeline.flatMap((item: any) => item.data.content_blocks || []);
   expect(blocks.some((b: any) => b?.type === "turn_outcome_marker" && b?.label === "no reply")).toBe(true);
+});
+
+test("processChat atomically promotes intermediate-only durable output in the terminal callback", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+
+  const db = await import("../../../src/db.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+
+  const source = db.storeAcceptedChatMessageSource({
+    id: `msg-${crypto.randomUUID()}`,
+    chat_jid: "web:default",
+    sender: "user",
+    sender_name: "User",
+    content: "finish one intermediate turn",
+    timestamp: new Date().toISOString(),
+    is_from_me: false,
+    is_bot_message: false,
+  }).source;
+
+  let bindingBeforeRunCompletion: string | null = null;
+  let operationAfterTerminalCallback: unknown = undefined;
+  const webMod = await import("../../../src/channels/web.js");
+  const web = new (webMod.WebChannel as any)({
+    queue: { enqueue: () => {} },
+    agentPool: {
+      setSessionBinder: () => {},
+      runAgent: async (_prompt: string, _chatJid: string, options: any) => {
+        options.onTurnComplete?.({ text: "Persisted intermediate result", attachments: [] });
+        bindingBeforeRunCompletion = (db.getDb().prepare(`SELECT operation_id FROM messages
+          WHERE chat_jid = ? AND is_bot_message = 1 ORDER BY rowid DESC LIMIT 1`).get("web:default") as {
+            operation_id: string | null;
+          }).operation_id;
+        const output = { status: "success" as const, result: null, attachments: [] };
+        expect(await options.onTerminalOutput?.(output)).toBe(true);
+        operationAfterTerminalCallback = db.getChatOperation("web:default");
+        return output;
+      },
+      getContextUsageForChat: async () => null,
+    },
+  });
+
+  await web.processChat("web:default", "default");
+
+  expect(operationAfterTerminalCallback).toBeNull();
+  expect(db.getChatOperation("web:default")).toBeNull();
+  const disposition = db.getChatOperationDisposition(source.sourceSeq);
+  expect(disposition).toMatchObject({
+    outcome: "succeeded",
+    cause: "intermediate_output_completed_run",
+    provenance: "web_process_chat_intermediate_completion",
+  });
+  expect(bindingBeforeRunCompletion).toBe(disposition!.operationId);
+  const botRows = db.getDb().prepare(`SELECT id, content, is_terminal_agent_reply, operation_id
+    FROM messages WHERE chat_jid = ? AND is_bot_message = 1 ORDER BY rowid`).all("web:default") as Array<{
+      id: string;
+      content: string;
+      is_terminal_agent_reply: number;
+      operation_id: string | null;
+    }>;
+  expect(botRows).toEqual([{
+    id: disposition!.terminalMessageId,
+    content: "Persisted intermediate result",
+    is_terminal_agent_reply: 1,
+    operation_id: disposition!.operationId,
+  }]);
+});
+
+test("prompt-lane terminal commit failure rolls back, broadcasts nothing, blocks durable ownership, and suppresses maintenance", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+
+  const db = await import("../../../src/db.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+  db.storeAcceptedChatMessageSource({
+    id: `msg-${crypto.randomUUID()}`,
+    chat_jid: "web:default",
+    sender: "user",
+    sender_name: "User",
+    content: "force terminal transaction failure",
+    timestamp: new Date().toISOString(),
+    is_from_me: false,
+    is_bot_message: false,
+  });
+  db.getDb().exec(`CREATE TRIGGER fail_terminal_disposition
+    BEFORE INSERT ON chat_operation_dispositions
+    BEGIN SELECT RAISE(ABORT, 'forced terminal completion failure'); END;`);
+
+  let maintenanceAttempts = 0;
+  let broadcasts = 0;
+  const webMod = await import("../../../src/channels/web.js");
+  const web = new (webMod.WebChannel as any)({
+    queue: { enqueue: () => {} },
+    agentPool: {
+      setSessionBinder: () => {},
+      runAgent: async (_prompt: string, _chatJid: string, options: any) => {
+        const output = { status: "success" as const, result: "must roll back", attachments: [] };
+        const committed = await options.onTerminalOutput?.(output);
+        if (committed) maintenanceAttempts += 1;
+        return output;
+      },
+      getContextUsageForChat: async () => null,
+    },
+  });
+  (web as any).interactionBroadcaster.broadcastAgentResponse = () => { broadcasts += 1; };
+
+  await web.processChat("web:default", "default");
+
+  expect(maintenanceAttempts).toBe(0);
+  expect(broadcasts).toBe(0);
+  expect(db.getChatOperation("web:default")).toMatchObject({ phase: "blocked", generation: 3 });
+  expect(db.getDb().prepare(`SELECT COUNT(*) AS count FROM messages
+    WHERE chat_jid = ? AND is_bot_message = 1`).get("web:default")).toEqual({ count: 0 });
+  expect(db.getDb().prepare("SELECT COUNT(*) AS count FROM chat_operation_dispositions").get()).toEqual({ count: 0 });
+});
+
+test("tool-complete without a draft commits one prompt-lane marker", async () => {
+  const ws = createTempWorkspace("piclaw-web-channel-");
+  cleanupWorkspace = ws.cleanup;
+  restoreEnv = setEnv({ PICLAW_WORKSPACE: ws.workspace, PICLAW_STORE: ws.store, PICLAW_DATA: ws.data });
+
+  const db = await import("../../../src/db.js");
+  db.initDatabase();
+  db.getDb().exec("DELETE FROM message_media; DELETE FROM messages; DELETE FROM chats; DELETE FROM chat_cursors;");
+  db.storeChatMetadata("web:default", new Date().toISOString(), "Web");
+  const source = db.storeAcceptedChatMessageSource({
+    id: `msg-${crypto.randomUUID()}`,
+    chat_jid: "web:default",
+    sender: "user",
+    sender_name: "User",
+    content: "tool-only response",
+    timestamp: new Date().toISOString(),
+    is_from_me: false,
+    is_bot_message: false,
+  }).source;
+
+  const webMod = await import("../../../src/channels/web.js");
+  const web = new (webMod.WebChannel as any)({
+    queue: { enqueue: () => {} },
+    agentPool: {
+      setSessionBinder: () => {},
+      runAgent: async (_prompt: string, _chatJid: string, options: any) => {
+        const output = { status: "tool_complete" as const, result: null, attachments: [] };
+        expect(await options.onTerminalOutput?.(output)).toBe(true);
+        return output;
+      },
+      getContextUsageForChat: async () => null,
+    },
+  });
+
+  await web.processChat("web:default", "default");
+
+  const disposition = db.getChatOperationDisposition(source.sourceSeq);
+  expect(disposition).toMatchObject({ outcome: "tool_complete", cause: "provider_tool_complete" });
+  const botMessages = db.getTimeline("web:default", 10)
+    .filter((item: any) => item.data.type === "agent_response");
+  expect(botMessages).toHaveLength(1);
+  expect(String(botMessages[0].data.content || "")).toBe("");
+  expect(botMessages[0].data.content_blocks).toContainEqual(expect.objectContaining({
+    type: "turn_outcome_marker",
+    kind: "tool_complete",
+    draft_recovered: false,
+  }));
 });
 
 test("processChat publishes queued follow-up only after current turn completes", async () => {

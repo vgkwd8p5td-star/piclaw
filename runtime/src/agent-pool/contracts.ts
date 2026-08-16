@@ -11,6 +11,7 @@ import type {
 import type { AttachmentInfo } from "./attachments.js";
 import type { AgentAbortCause } from "./abort-provenance.js";
 import type { PiclawCredentialStore } from "./credential-store.js";
+import type { ChatOperationOwner } from "../db.js";
 
 export type AgentFailureCategory =
   | "rate_limit"
@@ -27,6 +28,7 @@ export type AgentFailureCategory =
   | "session_corruption"
   | "non_recoverable"
   | "already_processing"
+  | "compaction_in_progress"
   | "provider_unavailable"
   | "unknown";
 
@@ -63,6 +65,29 @@ export interface AgentRecoveryMetadata {
 }
 
 /** Output from an agent run: response text, status, and token usage. */
+export interface GoalDeadlineCheckpointEvidence {
+  checkpointId: string;
+  oldTurnId: string;
+  timeoutMs: number;
+  reserveMs: number;
+  deadlineAt: string;
+  triggeredAt: string;
+  settledAt: string;
+  settlement: "abort_requested" | "idle" | "abort_failed";
+  abortError: string | null;
+  pendingSteering: string[];
+  pendingFollowUps: string[];
+}
+
+export interface GoalDeadlineCheckpointLatch {
+  checkpointId: string;
+  oldTurnId: string;
+  timeoutMs: number;
+  reserveMs: number;
+  deadlineAt: string;
+  triggeredAt: string;
+}
+
 export interface AgentOutput {
   status: "success" | "error" | "tool_complete";
   result: string | null;
@@ -78,8 +103,12 @@ export interface AgentOutput {
   nextAction?: string;
   /** A protected recovery ran without tools and must hand off to one ordinary tool-enabled turn. */
   requiresToolEnabledContinuation?: boolean;
+  /** Typed evidence used to bound durable post-compaction continuation policy. */
+  protectedRecoveryHandoff?: { afterSuccessfulCompaction: boolean };
   abortCause?: AgentAbortCause;
   abortOperation?: string;
+  /** Typed evidence that the web durable owner committed a pre-deadline Goal checkpoint. */
+  goalDeadlineCheckpoint?: GoalDeadlineCheckpointEvidence;
 }
 
 /** A single turn's output within a multi-turn agent run. */
@@ -117,11 +146,32 @@ export interface SidePromptOptions {
 
 /** Options for AgentPool.runAgent(): chatJid, messages, callbacks. */
 export interface RunAgentOptions {
+  /** Exact durable operation owner for persistent-session mutation fencing. */
+  operationOwner?: ChatOperationOwner;
   onEvent?: (event: AgentSessionEvent) => void;
   /** Called when a completed assistant message can be committed, including before tool dispatch. */
   onTurnComplete?: (turn: TurnOutput) => void;
   /** Called when completed provider commentary must remain transient. */
   onTurnDiscard?: (discard: TurnDiscard) => void;
+  /**
+   * Persist the final successful output before the prompt mutation lane is
+   * released. Returning true authorises post-turn maintenance after that lane
+   * has closed; false leaves maintenance suppressed.
+   */
+  onTerminalOutput?: (output: AgentOutput) => boolean | Promise<boolean>;
+  /** Persist a durable protected handoff while the prompt mutation lane is still held. */
+  onProtectedRecoveryHandoff?: (output: AgentOutput) => boolean | Promise<boolean>;
+  /**
+   * Optional Goal deadline ownership hook. It is absent for ordinary prompts.
+   * The synchronous latch runs before abort so the owning add-on can suppress
+   * only this turn's agent_end enqueue. AgentPool invokes the durable callback
+   * after abort/idle settlement while the prompt mutation lane is still held.
+   */
+  goalDeadlineCheckpoint?: {
+    reserveMs: number;
+    tryLatch: (latch: GoalDeadlineCheckpointLatch) => boolean;
+  };
+  onGoalDeadlineCheckpoint?: (evidence: GoalDeadlineCheckpointEvidence) => boolean | Promise<boolean>;
   /** Stable runtime turn identifier for observability/correlation. */
   turnId?: string;
   /** Optional browser/user correlation identifier supplied by the caller. */
@@ -155,14 +205,12 @@ export interface RunAgentOptions {
    * LLM-driven self-escalation beyond the ceiling.
    */
   toolCeilingFilter?: (toolName: string) => boolean;
-  /**
-   * Let the caller durably persist a protected-recovery continuation instead
-   * of running it inline. Web uses this to order queue intent before terminal
-   * message and cursor finalization.
-   */
-  deferToolEnabledContinuation?: boolean;
-  /** This run is the typed, one-shot ordinary continuation after protected recovery. */
+  /** This run is the internal, one-shot ordinary continuation after protected recovery. */
   protectedRecoveryContinuation?: boolean;
+  /** Explicit protected-recovery ownership policy; omitted preserves legacy internal one-shot behavior. */
+  protectedRecoveryHandoffMode?: "durable_externalize" | "durable_continuation";
+  /** The one internal post-compaction resume is currently executing. */
+  protectedRecoveryInternalResume?: boolean;
 }
 
 export interface RetrySettingsProvider {

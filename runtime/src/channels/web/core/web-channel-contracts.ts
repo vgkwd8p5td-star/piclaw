@@ -7,6 +7,7 @@
  */
 
 import type { AgentPool } from "../../../agent-pool.js";
+import type { AgentMessageAcceptanceHandler } from "../messaging/agent-message-acceptance.js";
 import type { SendMessageOptions } from "../messaging/message-write-flows.js";
 import type { WorkspaceDispatchChannel } from "../http/dispatch-workspace.js";
 import type { MediaDispatchChannel } from "../http/dispatch-media.js";
@@ -110,7 +111,8 @@ export interface WebChannelLike
   consumeQueuedFollowupItem(chatJid: string): QueuedFollowupItem | null;
   prependQueuedFollowupItem(chatJid: string, item: QueuedFollowupItem): void;
   replaceQueuedFollowupItem(chatJid: string, item: QueuedFollowupItem): boolean;
-  consumeQueuedFollowupPlaceholder(chatJid: string): number | null;
+  peekQueuedFollowupPlaceholder(chatJid: string): number | null;
+  consumeQueuedFollowupPlaceholder(chatJid: string, expectedRowId?: number): number | null;
   replaceQueuedFollowupPlaceholder(
     chatJid: string,
     rowId: number,
@@ -118,8 +120,11 @@ export interface WebChannelLike
     mediaIds: number[],
     contentBlocks: Array<Record<string, unknown>> | undefined,
     threadId?: number,
-    isTerminalAgentReply?: boolean
+    isTerminalAgentReply?: boolean,
+    beforeBroadcast?: (interaction: InteractionRow) => boolean,
+    deferBroadcast?: boolean,
   ): InteractionRow | null;
+  broadcastQueuedFollowupPlaceholderUpdate(interaction: InteractionRow): void;
   queuePendingSteering(chatJid: string, timestamp: string | undefined): void;
   consumePendingSteering(chatJid: string): string[];
 
@@ -195,7 +200,7 @@ export interface WebChannelLike
   handleAdaptiveCardAction(req: Request): Promise<Response>;
   handleAgentSidePrompt(req: Request): Promise<Response>;
   handleAgentSidePromptStream(req: Request): Promise<Response>;
-  handleAgentMessage(req: Request, pathname: string): Promise<Response>;
+  handleAgentMessage(req: Request, pathname: string, onAccepted?: AgentMessageAcceptanceHandler): Promise<Response>;
   resumeChat(chatJid: string, threadRootId?: number | null): void;
 
   /** Utility helpers shared via request helpers and helpers. */

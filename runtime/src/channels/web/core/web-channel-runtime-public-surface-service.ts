@@ -16,6 +16,7 @@ type WebChannelRuntimePublicSurfaceFollowupFacade = Pick<
   | "consumeQueuedFollowupItem"
   | "prependQueuedFollowupItem"
   | "replaceQueuedFollowupItem"
+  | "peekQueuedFollowupPlaceholder"
   | "consumeQueuedFollowupPlaceholder"
   | "getQueuedFollowupCount"
   | "getQueuedFollowupItems"
@@ -25,6 +26,7 @@ type WebChannelRuntimePublicSurfaceFollowupFacade = Pick<
   | "updateAgentStatus"
   | "getAgentStatus"
   | "replaceQueuedFollowupPlaceholder"
+  | "broadcastQueuedFollowupPlaceholderUpdate"
   | "getThreadRootId"
   | "resumeChat"
   | "skipFailedOnModelSwitch"
@@ -464,8 +466,12 @@ export class WebChannelRuntimePublicSurfaceService {
     return this.channel.runtimeFollowupFacade.replaceQueuedFollowupItem(chatJid, item);
   }
 
-  consumeQueuedFollowupPlaceholder(chatJid: string): number | null {
-    return this.channel.runtimeFollowupFacade.consumeQueuedFollowupPlaceholder(chatJid);
+  peekQueuedFollowupPlaceholder(chatJid: string): number | null {
+    return this.channel.runtimeFollowupFacade.peekQueuedFollowupPlaceholder(chatJid);
+  }
+
+  consumeQueuedFollowupPlaceholder(chatJid: string, expectedRowId?: number): number | null {
+    return this.channel.runtimeFollowupFacade.consumeQueuedFollowupPlaceholder(chatJid, expectedRowId);
   }
 
   getQueuedFollowupCount(chatJid: string): number {
@@ -515,6 +521,8 @@ export class WebChannelRuntimePublicSurfaceService {
     contentBlocks: Array<Record<string, unknown>> | undefined,
     threadId?: number,
     isTerminalAgentReply?: boolean,
+    beforeBroadcast?: (interaction: InteractionRow) => boolean,
+    deferBroadcast?: boolean,
   ): InteractionRow | null {
     return this.channel.runtimeFollowupFacade.replaceQueuedFollowupPlaceholder(
       chatJid,
@@ -524,7 +532,13 @@ export class WebChannelRuntimePublicSurfaceService {
       contentBlocks,
       threadId,
       isTerminalAgentReply,
+      beforeBroadcast,
+      deferBroadcast,
     );
+  }
+
+  broadcastQueuedFollowupPlaceholderUpdate(interaction: InteractionRow): void {
+    this.channel.runtimeFollowupFacade.broadcastQueuedFollowupPlaceholderUpdate(interaction);
   }
 
   getThreadRootId(chatJid: string, messageId: string): number | null {
